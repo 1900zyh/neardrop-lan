@@ -1,10 +1,12 @@
 # 邻传 · NearDrop
 
+**[⬇ 下载快船 NearDrop.exe（Windows x64）](https://github.com/1900zyh/neardrop-lan/releases/latest/download/NearDrop.exe)** · [版本说明](https://github.com/1900zyh/neardrop-lan/releases/latest) · [SHA-256 校验文件](https://github.com/1900zyh/neardrop-lan/releases/latest/download/NearDrop.exe.sha256)
+
 一个零第三方依赖的网页局域网传输工具。只需在一台电脑启动 Node.js 服务，同一局域网中的电脑、手机和平板即可用浏览器发送文字、图片和文件，无需安装客户端，也无需注册账号。
 
 ## 快船 · Windows 单文件版
 
-在 Windows x64 上双击 `快船.exe` 即可启动并打开浏览器，程序自带 Node.js。双击任务栏通知区域的纸飞机图标可以重新打开页面。右键选择「退出快船」会同时停止后台服务并保留传输记录。
+在 Windows x64 上双击下载的 `NearDrop.exe` 即可启动并打开浏览器，程序自带 Node.js。双击任务栏通知区域的纸飞机图标可以重新打开页面。右键选择「退出快船」会同时停止后台服务并保留传输记录。
 
 重复启动会打开已有服务。默认端口 3210 被占用时，程序会尝试其他可用端口。请用页面上的二维码或地址连接。手动设置 `PORT` 后只使用指定端口。
 
