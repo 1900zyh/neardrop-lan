@@ -1,0 +1,5 @@
+Node.js v24.16.0, Windows x64
+Binary: https://nodejs.org/download/release/v24.16.0/win-x64/node.exe
+SHA-256: b3094d0b49f9ad602262a9921551737bb97637c05dd357a06ae98188d7290aa3
+Source: https://nodejs.org/download/release/v24.16.0/node-v24.16.0.tar.gz
+License: Node-LICENSE.txt

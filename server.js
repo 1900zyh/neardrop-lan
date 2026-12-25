@@ -1,31 +1,24 @@
 import http from 'node:http';
+import { once } from 'node:events';
 import { createReadStream } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
-import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { isIPv4 } from 'node:net';
 import { fileURLToPath } from 'node:url';
-import { spawn } from 'node:child_process';
+import { claimDirectory, dataDirectory, openBrowser, runLauncher } from './launcher.js';
+import { expired, openStore } from './storage.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '1.0.0';
-
-function openBrowser(url) {
-  const command = process.platform === 'win32' ? 'rundll32.exe' : process.platform === 'darwin' ? 'open' : 'xdg-open';
-  const args = process.platform === 'win32' ? ['url.dll,FileProtocolHandler', url] : [url];
-  const fallback = () => console.log(`未能自动打开浏览器，请手动访问：${url}`);
-  try {
-    const browser = spawn(command, args, { detached: true, stdio: 'ignore', windowsHide: true });
-    browser.once('error', fallback);
-    browser.once('exit', (code) => { if (code) fallback(); });
-    browser.unref();
-  } catch { fallback(); }
-}
+const VERSION = '1.1.0';
 const SAFE_IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 const PUBLIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
   ['/index.html', ['index.html', 'text/html; charset=utf-8']],
   ['/app.js', ['app.js', 'text/javascript; charset=utf-8']],
+  ['/qr.js', ['qr.js', 'text/javascript; charset=utf-8']],
+  ['/theme.js', ['theme.js', 'text/javascript; charset=utf-8']],
   ['/styles.css', ['styles.css', 'text/css; charset=utf-8']],
   ['/icons.svg', ['icons.svg', 'image/svg+xml']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
@@ -47,32 +40,52 @@ function positiveNumber(value, fallback, name, integer = true) {
   return result;
 }
 
-export function localAddresses(port, interfaces = os.networkInterfaces()) {
-  const addresses = new Map();
-  const virtualName = /vmware|virtual|vethernet|wsl|docker|tun(?:nel)?|tap|mihomo|vpn|hyper-v|tailscale|zerotier|wireguard|loopback|bluetooth|蓝牙|虚拟/i;
-  const physicalName = /wi[\s-]?fi|wlan|ethernet|以太网|无线/i;
-  let order = 0;
-  for (const [name, list] of Object.entries(interfaces)) {
-    for (const item of list || []) {
-      if (item.family !== 'IPv4' || item.internal || item.address.startsWith('169.254.')) continue;
-      const octets = item.address.split('.').map(Number);
-      const privateAddress = octets[0] === 10 || (octets[0] === 172 && octets[1] >= 16 && octets[1] <= 31) || (octets[0] === 192 && octets[1] === 168);
-      // Home Wi-Fi/Ethernet comes first; keep VPN and VM networks as alternate routes.
-      const rank = virtualName.test(name) ? (privateAddress ? 4 : 5)
-        : privateAddress ? (physicalName.test(name) ? 0 : 1)
-          : physicalName.test(name) ? 2 : 3;
-      const previous = addresses.get(item.address);
-      if (!previous || rank < previous.rank) addresses.set(item.address, { rank, order: order++, url: `http://${item.address}:${port}` });
-    }
-  }
-  return [...addresses.values()].sort((a, b) => a.rank - b.rank || a.order - b.order).map((item) => item.url);
+function interfaceKind(name) {
+  if (/vmware|vmnet|virtual|vethernet|wsl|docker|tun(?:nel)?|tap|clash|mihomo|vpn|hyper-v|tailscale|zerotier|wireguard|loopback|bluetooth|wi[- ]?fi direct|蓝牙|虚拟/i.test(name)) return 'virtual';
+  if (/wi[- ]?fi|wlan|wireless|无线/i.test(name)) return 'wifi';
+  if (/ethernet|以太网|本地连接|^eth[0-9]/i.test(name)) return 'ethernet';
+  return 'other';
 }
 
-function sameToken(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const left = Buffer.from(a);
-  const right = Buffer.from(b);
-  return left.length === right.length && timingSafeEqual(left, right);
+function lanInterfaces(port, interfaces) {
+  const priority = { wifi: 0, ethernet: 1, other: 2, virtual: 3 };
+  const addresses = new Map();
+  for (const [name, list] of Object.entries(interfaces || {})) {
+    const kind = interfaceKind(name);
+    for (const item of list || []) {
+      if (item?.internal || !isIPv4(item?.address) || !['IPv4', 4].includes(item.family)) continue;
+      const [first, second] = item.address.split('.').map(Number);
+      if (first === 0 || first === 127 || first >= 224 || (first === 169 && second === 254)) continue;
+      // Discard benchmark/TUN addresses commonly assigned by proxy software.
+      if (first === 198 && [18, 19].includes(second)) continue;
+      const local = first === 10 || (first === 172 && second >= 16 && second <= 31) || (first === 192 && second === 168);
+      const rank = priority[kind] + (local ? 0 : 4);
+      const url = 'http://' + item.address + ':' + port;
+      if (!addresses.has(url) || addresses.get(url).rank > rank) addresses.set(url, { rank, name, kind, url });
+    }
+  }
+  return [...addresses.values()].sort((a, b) => a.rank - b.rank).map(({ name, kind, url }) => ({ name, kind, url }));
+}
+
+export function localAddresses(port, interfaces = os.networkInterfaces()) {
+  return lanInterfaces(port, interfaces).map((item) => item.url);
+}
+
+function isLoopback(address) {
+  return address === '::1' || address?.replace(/^::ffff:/, '').startsWith('127.');
+}
+
+function serviceAddresses(server, getInterfaces = os.networkInterfaces) {
+  const { address, port } = server.address();
+  const wildcard = address === '0.0.0.0' || address === '::';
+  const host = wildcard || address === '127.0.0.1' ? 'localhost' : address.includes(':') ? '[' + address + ']' : address;
+  const local = 'http://' + host + ':' + port;
+  let interfaces = [];
+  if (!isLoopback(address)) {
+    try { interfaces = lanInterfaces(port, getInterfaces()); } catch { /* Retry on the next info request. */ }
+    if (!wildcard) interfaces = [interfaces.find((item) => item.url === local) || { url: local, name: address, kind: 'other' }];
+  }
+  return { local, interfaces, addresses: interfaces.map((item) => item.url), port };
 }
 
 function textValue(value, max, label) {
@@ -125,44 +138,40 @@ function publicItem(item) {
   return result;
 }
 
-/**
- * Create a dependency-free LAN relay. The returned native http.Server is not listening yet.
- * await server.shutdown() closes SSE streams, the listener, and this run's temporary files.
- */
+/** Create a LAN relay. Call shutdown() to finish ongoing writes and release the data directory. */
 export async function createLanServer(options = {}) {
   const config = {
     port: Number(options.port ?? process.env.PORT ?? 3210),
     host: options.host ?? process.env.HOST ?? '0.0.0.0',
     maxFileSize: positiveNumber(options.maxFileSize ?? process.env.MAX_FILE_SIZE, 2 * 1024 ** 3, 'MAX_FILE_SIZE'),
     chunkSize: positiveNumber(options.chunkSize, 1024 ** 2, 'chunkSize'),
-    retentionHours: positiveNumber(options.retentionHours ?? process.env.RETENTION_HOURS, 24, 'RETENTION_HOURS', false),
+    retentionHours: Number(options.retentionHours ?? process.env.RETENTION_HOURS ?? 0),
     maxStorageBytes: positiveNumber(options.maxStorageBytes ?? process.env.MAX_STORAGE_BYTES, 10 * 1024 ** 3, 'MAX_STORAGE_BYTES'),
-    maxItems: positiveNumber(options.maxItems, 200, 'maxItems'),
+    maxItems: positiveNumber(options.maxItems ?? process.env.MAX_ITEMS, 2000, 'MAX_ITEMS'),
     sweepIntervalMs: positiveNumber(options.sweepIntervalMs, 60_000, 'sweepIntervalMs'),
     shutdownGraceMs: positiveNumber(options.shutdownGraceMs, 1000, 'shutdownGraceMs'),
   };
   if (!Number.isInteger(config.port) || config.port < 0 || config.port > 65535) throw new Error('PORT 必须是 0–65535 的整数');
   const retentionMs = config.retentionHours * 3_600_000;
-  const dataRoot = path.resolve(options.dataDir ?? process.env.DATA_DIR ?? path.join(os.tmpdir(), 'linchuan-transfer'));
-  await fs.mkdir(dataRoot, { recursive: true });
-  const dataDir = await fs.mkdtemp(path.join(dataRoot, 'session-'));
-  await fs.writeFile(path.join(dataDir, 'owner.json'), JSON.stringify({ app: 'linchuan-transfer', pid: process.pid, createdAt: Date.now() }));
-  const cleanOrphans = async () => {
-    const entries = await fs.readdir(dataRoot, { withFileTypes: true }).catch(() => []);
-    for (const entry of entries) {
-      if (!entry.isDirectory() || !entry.name.startsWith('session-')) continue;
-      const directory = path.join(dataRoot, entry.name);
-      if (directory === dataDir) continue;
-      try {
-        const owner = JSON.parse(await fs.readFile(path.join(directory, 'owner.json'), 'utf8'));
-        if (owner.app !== 'linchuan-transfer' || !Number.isSafeInteger(owner.pid) || Date.now() - owner.createdAt <= retentionMs) continue;
-        let running = true;
-        try { process.kill(owner.pid, 0); } catch (error) { if (error.code === 'ESRCH') running = false; }
-        if (!running) await fs.rm(directory, { recursive: true, force: true });
-      } catch { /* Only remove known, expired data owned by this application. */ }
-    }
+  if (!(retentionMs >= 0) || !Number.isFinite(new Date(Date.now() + retentionMs).getTime())) {
+    throw new Error('RETENTION_HOURS 必须是非负的有效小时数，0 表示长期保存。');
+  }
+  const partialMs = Math.min(retentionMs || Infinity, 7 * 86_400_000);
+  const expiry = (partial = false) => {
+    const lifetime = partial ? partialMs : retentionMs;
+    return lifetime ? new Date(Date.now() + lifetime).toISOString() : null;
   };
-  await cleanOrphans();
+  const root = path.join(dataDirectory(options.dataDir), 'neardrop-v1');
+  await fs.mkdir(root, { recursive: true, mode: 0o700 });
+  const dataDir = await fs.realpath(root);
+  let server;
+  const releaseDirectory = await claimDirectory(dataDir,
+    () => server?.listening ? serviceAddresses(server).local : null,
+    () => server.shutdown());
+  let store;
+  try { store = await openStore(dataDir); }
+  catch (error) { await releaseDirectory(); throw error; }
+  for (const diagnostic of store.diagnostics || []) console.error('[数据恢复] ' + diagnostic.message);
   const clients = new Map();
   const tokens = new Map();
   const rooms = new Map();
@@ -174,19 +183,37 @@ export async function createLanServer(options = {}) {
     if (!rooms.has(name)) rooms.set(name, { items: new Map(), requests: new Map() });
     return rooms.get(name);
   };
+  for (const { room, item } of store.saved) {
+    const state = roomFor(room);
+    state.items.set(item.id, item);
+    state.requests.set(item.requestKey, item.id);
+    if (item.reserved) reservedBytes += item.size;
+  }
+  store.saved.length = 0;
+  // Serialize metadata commits. Upload data streams and downloads remain independent.
+  let pending = Promise.resolve();
+  function commit(action) {
+    const operation = pending.then(action);
+    pending = operation.catch(() => {});
+    return operation;
+  }
   const clientView = (client) => ({ id: client.id, name: client.name, room: client.room });
   const onlineClients = (room) => [...clients.values()]
     .filter((client) => client.room === room && client.online)
-    .map((client) => ({ id: client.id, name: client.name, online: true }));
+    .map((client) => ({ id: client.id, name: client.name, online: true, mobile: client.mobile }));
   const snapshot = (room) => ({
     clients: onlineClients(room),
-    items: [...roomFor(room).items.values()].filter((item) => Date.parse(item.expiresAt) > Date.now()).map(publicItem),
+    items: [...roomFor(room).items.values()].filter((item) => !expired(item)).map(publicItem),
   });
   const send = (stream, event, data) => {
     if (stream.destroyed || stream.writableEnded) return;
-    // A stalled browser reconnects with a fresh snapshot instead of growing a buffer forever.
-    if (stream.writableLength > 1024 ** 2) { stream.end(); return; }
-    stream.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    // A single large history is allowed. Bound extra bytes queued behind a stalled write.
+    if (stream.writableLength > (stream.initialBuffer || 0) + 1024 ** 2) { stream.destroy(); return; }
+    const ready = stream.write('event: ' + event + '\ndata: ' + JSON.stringify(data) + '\n\n');
+    if (!ready && !stream.initialBuffer) {
+      stream.initialBuffer = stream.writableLength;
+      stream.once('drain', () => { stream.initialBuffer = 0; });
+    }
   };
   const broadcast = (room, event, data) => {
     for (const client of clients.values()) {
@@ -214,42 +241,104 @@ export async function createLanServer(options = {}) {
   };
   const removeItem = async (room, item) => {
     const state = roomFor(room);
-    if (!state.items.delete(item.id)) return;
-    if (item.requestKey) state.requests.delete(item.requestKey);
-    if (item.type === 'file' && item.reserved) {
-      reservedBytes -= item.size;
-      item.reserved = false;
-      await fs.rm(item.filePath, { force: true }).catch(() => {});
-    }
+    item.locked = true;
+    try {
+      await store.removeItem(item);
+      state.items.delete(item.id);
+      state.requests.delete(item.requestKey);
+      if (item.reserved) reservedBytes -= item.size;
+    } finally { item.locked = false; }
   };
-  const makeSpace = async (room) => {
-    const state = roomFor(room);
+  const removeExpiredItems = async (room, state, now = Date.now()) => {
     let removed = false;
-    while (state.items.size >= config.maxItems) {
-      const candidate = [...state.items.values()].find((item) => item.status !== 'uploading' && !item.locked);
-      if (!candidate) throw new HttpError(429, '当前传输较多，请稍后再试', 'ROOM_FULL');
-      await removeItem(room, candidate);
+    for (const item of state.items.values()) {
+      if (item.locked || !expired(item, now)) continue;
+      await removeItem(room, item);
       removed = true;
     }
     if (removed) broadcast(room, 'snapshot', snapshot(room));
   };
-  const auth = (req, url, queryAllowed = false) => {
+  const register = (profile) => {
+    const client = { ...profile, streams: new Set(), online: false, lastSeen: Date.now() };
+    clients.set(client.id, client);
+    tokens.set(client.tokenHash, client);
+    return client;
+  };
+  const digest = (token) => createHash('sha256').update(token).digest('hex');
+  async function lookupDevice(token) {
+    if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return null;
+    const hash = digest(token);
+    if (tokens.has(hash)) return tokens.get(hash);
+    const device = await store.findDevice(hash);
+    if (!device) return null;
+    return tokens.get(hash) || register(device);
+  }
+  async function auth(req, url, queryAllowed = false) {
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : (queryAllowed ? url.searchParams.get('token') : '');
-    const client = tokens.get(token);
+    const client = await lookupDevice(token);
     if (!client) throw new HttpError(401, '连接已失效，请重新加入空间', 'UNAUTHORIZED');
     client.lastSeen = Date.now();
     return client;
-  };
+  }
   const findItem = (client, id, ownerOnly = false) => {
     const item = roomFor(client.room).items.get(id);
-    if (!item || Date.parse(item.expiresAt) <= Date.now()) throw new HttpError(404, '内容不存在或已过期', 'NOT_FOUND');
+    if (!item || expired(item)) throw new HttpError(404, '内容不存在或已过期', 'NOT_FOUND');
     if (ownerOnly && item.senderId !== client.id) throw new HttpError(403, '只有发送者可以操作此传输', 'FORBIDDEN');
     return item;
   };
   const publishedConfig = () => ({ maxFileSize: config.maxFileSize, chunkSize: config.chunkSize, retentionHours: config.retentionHours });
-  const knownHosts = new Set(['localhost', '127.0.0.1', '[::1]', os.hostname().toLowerCase(), config.host.toLowerCase()]);
-  for (const list of Object.values(os.networkInterfaces())) for (const item of list || []) knownHosts.add(item.address.toLowerCase());
+  const knownHosts = new Set(['localhost', '127.0.0.1', '::1', os.hostname().toLowerCase(), config.host.toLowerCase()]);
+
+  async function createItem(client, type, body) {
+    const room = client.room;
+    const state = roomFor(room);
+    const key = client.id + ':' + type + ':' + requestKey(body.requestId);
+    const previous = state.items.get(state.requests.get(key));
+    if (previous && !expired(previous)) return { status: 200, item: previous };
+    if (previous?.locked) throw new HttpError(409, '文件正在写入，请稍后重试', 'UPLOAD_BUSY', { offset: previous.offset });
+    if (previous || state.items.size >= config.maxItems) await removeExpiredItems(room, state);
+    if (state.items.size >= config.maxItems) {
+      throw new HttpError(507, '记录已达上限，请先删除不需要的内容或切换空间。', 'ROOM_FULL');
+    }
+    const item = {
+      id: randomUUID(), type, senderId: client.id, senderName: client.name,
+      createdAt: new Date().toISOString(), expiresAt: expiry(type === 'file'),
+      status: type === 'text' ? 'ready' : 'uploading', receipts: [], requestKey: key,
+    };
+    if (type === 'text') item.text = textValue(body.text, 10_000, '消息');
+    else {
+      const name = Buffer.from(textValue(body.name, 255, '文件名').replace(/[\r\n]/g, ' '), 'utf8').toString('utf8');
+      const size = body.size;
+      if (!Number.isSafeInteger(size) || size < 0) throw new HttpError(400, '文件大小无效', 'INVALID_SIZE');
+      if (size > config.maxFileSize) throw new HttpError(413, '文件超出单文件大小限制', 'FILE_TOO_LARGE');
+      if (reservedBytes + size > config.maxStorageBytes) {
+        for (const [name, roomState] of rooms) {
+          await removeExpiredItems(name, roomState);
+          if (reservedBytes + size <= config.maxStorageBytes) break;
+        }
+        if (reservedBytes + size > config.maxStorageBytes) throw new HttpError(507, '存储空间不足，请删除不再需要的文件。', 'STORAGE_FULL');
+      }
+      const mime = typeof body.mime === 'string' && body.mime.length <= 127 && /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(body.mime)
+        ? body.mime.toLowerCase() : 'application/octet-stream';
+      Object.assign(item, { name, size, mime, offset: 0, filePath: store.filePath(item.id), reserved: true });
+      const handle = await fs.open(item.filePath, 'wx', 0o600);
+      await handle.close();
+    }
+    try { await store.saveItem(room, item); }
+    catch (error) {
+      if (item.reserved) await store.removeFile(item.id);
+      throw error;
+    }
+    if (item.reserved) reservedBytes += item.size;
+    state.items.set(item.id, item);
+    state.requests.set(key, item.id);
+    if (type === 'file') {
+      for (const stream of client.streams) send(stream, 'transfer-created', { requestId: body.requestId, id: item.id });
+    }
+    itemEvent(room, item);
+    return { status: 201, item };
+  }
 
   async function handler(req, res) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -262,13 +351,19 @@ export async function createLanServer(options = {}) {
       if (closing) throw new HttpError(503, '服务正在关闭，请稍后重试', 'SHUTTING_DOWN');
       let url;
       try { url = new URL(req.url, `http://${req.headers.host}`); } catch { throw new HttpError(400, '请求地址无效'); }
-      if (!knownHosts.has(url.hostname.toLowerCase())) throw new HttpError(403, '请使用本机或局域网 IP 地址访问服务', 'INVALID_HOST');
+      const hostname = url.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+      const localAddress = req.socket.localAddress?.replace(/^::ffff:/, '');
+      const localAccess = isLoopback(req.socket.remoteAddress) && (hostname === 'localhost' || isLoopback(hostname));
+      if (!knownHosts.has(hostname) && hostname !== localAddress) {
+        const current = serviceAddresses(server, options.networkInterfaces);
+        if (!current.addresses.includes(url.origin)) throw new HttpError(403, '请使用本机或局域网 IP 地址访问服务', 'INVALID_HOST');
+      }
       if (req.headers.origin && req.headers.origin !== url.origin) throw new HttpError(403, '不允许跨站请求', 'INVALID_ORIGIN');
       if (req.method === 'OPTIONS') throw new HttpError(405, '不允许跨站请求', 'METHOD_NOT_ALLOWED');
 
       if (req.method === 'GET' && url.pathname === '/api/info') {
-        const port = server.address()?.port ?? config.port;
-        return json(res, 200, { addresses: localAddresses(port), port, ...publishedConfig(), version: VERSION });
+        const { addresses, interfaces, port } = serviceAddresses(server, options.networkInterfaces);
+        return json(res, 200, { service: 'neardrop', addresses, interfaces, port, localAccess, ...publishedConfig(), version: VERSION });
       }
       if (!['GET', 'HEAD', 'PUT'].includes(req.method)) {
         const key = req.socket.remoteAddress || 'unknown';
@@ -282,27 +377,33 @@ export async function createLanServer(options = {}) {
         const name = textValue(body.name, 40, '设备名称');
         const room = body.room === 'lobby' || !body.room ? 'lobby' : String(body.room).trim().toUpperCase();
         if (room !== 'lobby' && !/^[A-Z0-9]{6}$/.test(room)) throw new HttpError(400, '空间码需要 6 位大写字母或数字', 'INVALID_ROOM');
-        let client = clients.get(body.clientId);
-        if (!client || !sameToken(client.token, body.token)) {
-          if (clients.size >= 2000) throw new HttpError(503, '当前设备过多，请稍后重试', 'CLIENT_LIMIT');
-          client = { id: randomUUID(), token: randomBytes(32).toString('base64url'), streams: new Set(), room, name, online: false, lastSeen: Date.now() };
-          clients.set(client.id, client);
-          tokens.set(client.token, client);
-        } else if (client.room !== room) {
-          const oldRoom = client.room;
-          for (const stream of client.streams) stream.end();
-          client.streams.clear();
-          client.room = room;
-          presence(oldRoom);
-        }
-        client.name = name;
-        markOnline(client);
-        markOfflineLater(client);
-        presence(room);
-        return json(res, 200, { client: clientView(client), token: client.token, config: publishedConfig(), snapshot: snapshot(room) });
+        const { client, token } = await commit(async () => {
+          let token = body.token;
+          let client = await lookupDevice(token);
+          // A device has a separate identity per space. Switching one tab cannot move another.
+          if (!client || client.id !== body.clientId || client.room !== room) {
+            if (clients.size >= 2000) throw new HttpError(503, '当前设备过多，请稍后重试', 'CLIENT_LIMIT');
+            token = randomBytes(32).toString('base64url');
+            const profile = { id: randomUUID(), name, room, mobile: Boolean(body.mobile), tokenHash: digest(token) };
+            await store.saveDevice(profile);
+            client = register(profile);
+          } else {
+            const mobile = typeof body.mobile === 'boolean' ? body.mobile : client.mobile;
+            if (client.name !== name || client.mobile !== mobile) {
+              await store.saveDevice({ ...client, name, mobile });
+              Object.assign(client, { name, mobile });
+              if (client.online) presence(room);
+            }
+          }
+          markOnline(client);
+          markOfflineLater(client);
+          return { client, token };
+        });
+        return json(res, 200, { client: clientView(client), token, config: { ...publishedConfig(), localAccess }, snapshot: snapshot(room) });
       }
       if (url.pathname === '/api/events' && req.method === 'GET') {
-        const client = auth(req, url, true);
+        const client = await auth(req, url, true);
+        if (closing || res.destroyed) return res.end();
         if (client.streams.size >= 4) {
           const first = client.streams.values().next().value;
           first.end();
@@ -313,8 +414,7 @@ export async function createLanServer(options = {}) {
         client.streams.add(res);
         markOnline(client);
         send(res, 'snapshot', snapshot(client.room));
-        presence(client.room);
-        req.on('close', () => {
+        res.on('close', () => {
           client.streams.delete(res);
           if (!client.streams.size) markOfflineLater(client);
         });
@@ -322,65 +422,31 @@ export async function createLanServer(options = {}) {
       }
       if (url.pathname.startsWith('/api/')) {
         const download = /^\/api\/files\/([^/]+)$/.exec(url.pathname);
-        const client = auth(req, url, Boolean(download));
+        const client = await auth(req, url, Boolean(download));
         const currentRoom = client.room;
-        if (req.method === 'GET' && url.pathname === '/api/snapshot') return json(res, 200, snapshot(client.room));
+        if (req.method === 'GET' && url.pathname === '/api/snapshot') {
+          markOnline(client);
+          markOfflineLater(client);
+          return json(res, 200, snapshot(currentRoom));
+        }
         if (req.method === 'PATCH' && url.pathname === '/api/profile') {
-          const body = await readJson(req);
-          client.name = textValue(body.name, 40, '设备名称');
-          presence(client.room);
+          const name = textValue((await readJson(req)).name, 40, '设备名称');
+          await commit(async () => {
+            await store.saveDevice({ ...client, name });
+            client.name = name;
+            presence(currentRoom);
+          });
           return json(res, 200, { client: clientView(client) });
         }
         if (req.method === 'POST' && ['/api/messages', '/api/transfers'].includes(url.pathname)) {
           const body = await readJson(req);
           const type = url.pathname === '/api/messages' ? 'text' : 'file';
-          const state = roomFor(currentRoom);
-          const previousLock = state.createLock || Promise.resolve();
-          let releaseLock;
-          state.createLock = new Promise((resolve) => { releaseLock = resolve; });
-          await previousLock;
-          try {
-          const key = `${client.id}:${type}:${requestKey(body.requestId)}`;
-          const previous = state.items.get(state.requests.get(key));
-          if (previous) return json(res, 200, { item: publicItem(previous) });
-          let data;
-          if (type === 'text') data = { text: textValue(body.text, 10_000, '消息') };
-          else {
-            // Normalize malformed Unicode so filename encoding can never break a download.
-            const name = Buffer.from(textValue(body.name, 255, '文件名').replace(/[\r\n]/g, ' '), 'utf8').toString('utf8');
-            const size = body.size;
-            if (!Number.isSafeInteger(size) || size < 0) throw new HttpError(400, '文件大小无效', 'INVALID_SIZE');
-            if (size > config.maxFileSize) throw new HttpError(413, '文件超出单文件大小限制', 'FILE_TOO_LARGE');
-            if (reservedBytes + size > config.maxStorageBytes) throw new HttpError(507, '暂存空间不足，请稍后重试或联系服务运行者', 'STORAGE_FULL');
-            const mime = typeof body.mime === 'string' && body.mime.length <= 127 && /^[a-zA-Z0-9!#$&^_.+-]+\/[a-zA-Z0-9!#$&^_.+-]+$/.test(body.mime) ? body.mime.toLowerCase() : 'application/octet-stream';
-            data = { name, size, mime, offset: 0 };
-          }
-          await makeSpace(currentRoom);
-          // Recheck after the await: parallel creates must not over-reserve disk space.
-          if (type === 'file' && reservedBytes + data.size > config.maxStorageBytes) throw new HttpError(507, '暂存空间不足，请稍后重试', 'STORAGE_FULL');
-          const item = {
-            id: randomUUID(), type, senderId: client.id, senderName: client.name,
-            createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + retentionMs).toISOString(),
-            status: type === 'text' ? 'ready' : 'uploading', receipts: [], requestKey: key, ...data,
-          };
-          if (type === 'file') {
-            item.filePath = path.join(dataDir, item.id);
-            item.reserved = true;
-            reservedBytes += item.size;
-            try { const handle = await fs.open(item.filePath, 'wx'); await handle.close(); }
-            catch (error) { reservedBytes -= item.size; throw error; }
-          }
-          state.items.set(item.id, item);
-          state.requests.set(key, item.id);
-          itemEvent(currentRoom, item);
-          return json(res, 201, { item: publicItem(item) });
-          } finally {
-            releaseLock();
-          }
+          const result = await commit(() => createItem(client, type, body));
+          return json(res, result.status, { item: publicItem(result.item) });
         }
         const transfer = /^\/api\/transfers\/([^/]+)(\/complete)?$/.exec(url.pathname);
         if (transfer) {
-          const item = findItem({ id: client.id, room: currentRoom }, transfer[1], req.method !== 'GET');
+          const item = findItem(client, transfer[1], req.method !== 'GET');
           if (item.type !== 'file') throw new HttpError(404, '传输不存在', 'NOT_FOUND');
           if (req.method === 'GET' && !transfer[2]) return json(res, 200, { item: publicItem(item) });
           if (req.method === 'PUT' && !transfer[2]) {
@@ -408,7 +474,10 @@ export async function createLanServer(options = {}) {
                 written += chunk.length;
               }
               if (!written) throw new HttpError(400, '上传分块不能为空', 'EMPTY_CHUNK');
-              item.offset += written;
+              await handle.sync();
+              const progress = { offset: offset + written, expiresAt: expiry(true) };
+              await store.saveItem(currentRoom, { ...item, ...progress });
+              Object.assign(item, progress);
             } catch (error) {
               if (handle) await handle.truncate(offset).catch(() => {});
               throw error;
@@ -419,40 +488,58 @@ export async function createLanServer(options = {}) {
             itemEvent(currentRoom, item);
             return json(res, 200, { offset: item.offset, item: publicItem(item) });
           }
-          if (req.method === 'POST' && transfer[2]) {
-            await readJson(req);
-            if (item.status === 'ready') return json(res, 200, { item: publicItem(item) });
-            if (item.status === 'cancelled') throw new HttpError(409, '传输已取消', 'TRANSFER_CLOSED');
-            if (item.locked || item.offset !== item.size) throw new HttpError(409, '文件尚未上传完成，请继续重试', 'UPLOAD_INCOMPLETE', { offset: item.offset });
-            item.status = 'ready';
-            itemEvent(currentRoom, item);
-            return json(res, 200, { item: publicItem(item) });
-          }
-          if (req.method === 'DELETE' && !transfer[2]) {
-            if (item.locked) throw new HttpError(409, '文件正在写入，请稍后取消', 'UPLOAD_BUSY', { offset: item.offset });
-            if (item.status !== 'cancelled') {
-              item.status = 'cancelled';
-              if (item.reserved) {
-                reservedBytes -= item.size;
-                item.reserved = false;
-                await fs.rm(item.filePath, { force: true }).catch(() => {});
-              }
-              itemEvent(currentRoom, item);
-            }
+          const complete = req.method === 'POST' && transfer[2];
+          const cancel = req.method === 'DELETE' && !transfer[2];
+          if (complete || cancel) {
+            if (complete) await readJson(req);
+            await commit(async () => {
+              findItem(client, item.id, true);
+              if (item.locked) throw new HttpError(409, '文件正在写入，请稍后重试', 'UPLOAD_BUSY', { offset: item.offset });
+              const status = complete ? 'ready' : 'cancelled';
+              if (item.status === status) return;
+              if (item.status !== 'uploading') throw new HttpError(409, '传输已结束', 'TRANSFER_CLOSED', { item: publicItem(item) });
+              if (complete && item.offset !== item.size) throw new HttpError(409, '文件尚未上传完成，请继续重试', 'UPLOAD_INCOMPLETE', { offset: item.offset });
+              item.locked = true;
+              try {
+                const change = { status, expiresAt: expiry(!complete) };
+                await store.saveItem(currentRoom, { ...item, ...change });
+                Object.assign(item, change);
+                if (cancel) {
+                  reservedBytes -= item.size;
+                  item.reserved = false;
+                  await store.removeFile(item.id);
+                }
+                itemEvent(currentRoom, item);
+              } finally { item.locked = false; }
+            });
             return json(res, 200, { item: publicItem(item) });
           }
         }
         const receipt = /^\/api\/items\/([^/]+)\/receipt$/.exec(url.pathname);
         if (receipt && req.method === 'POST') {
           await readJson(req);
-          const item = findItem(client, receipt[1]);
-          if (item.senderId === client.id) throw new HttpError(400, '无需确认自己发送的内容', 'OWN_RECEIPT');
-          if (item.status !== 'ready') throw new HttpError(409, '内容尚不可接收', 'NOT_READY');
-          if (!item.receipts.some((entry) => entry.clientId === client.id)) {
-            item.receipts.push({ clientId: client.id, name: client.name, at: new Date().toISOString() });
-            itemEvent(client.room, item);
-          }
+          const item = await commit(async () => {
+            const item = findItem(client, receipt[1]);
+            if (item.senderId === client.id) throw new HttpError(400, '无需确认自己发送的内容', 'OWN_RECEIPT');
+            if (item.status !== 'ready') throw new HttpError(409, '内容尚不可接收', 'NOT_READY');
+            if (item.receipts.some((entry) => entry.clientId === client.id)) return item;
+            const receipts = [...item.receipts, { clientId: client.id, name: client.name, at: new Date().toISOString() }];
+            await store.saveItem(currentRoom, { ...item, receipts });
+            item.receipts = receipts;
+            itemEvent(currentRoom, item);
+            return item;
+          });
           return json(res, 200, { item: publicItem(item) });
+        }
+        const deletion = /^\/api\/items\/([^/]+)$/.exec(url.pathname);
+        if (deletion && req.method === 'DELETE') {
+          await commit(async () => {
+            const item = findItem(client, deletion[1], !localAccess);
+            if (item.locked || item.status === 'uploading') throw new HttpError(409, '请先完成或取消上传', 'UPLOAD_BUSY');
+            await removeItem(currentRoom, item);
+            broadcast(currentRoom, 'snapshot', snapshot(currentRoom));
+          });
+          return json(res, 200, { ok: true });
         }
         if (download && ['GET', 'HEAD'].includes(req.method)) {
           const item = findItem(client, download[1]);
@@ -510,7 +597,7 @@ export async function createLanServer(options = {}) {
   }
 
   const activeHandlers = new Set();
-  const server = http.createServer((req, res) => {
+  server = http.createServer((req, res) => {
     const task = handler(req, res);
     activeHandlers.add(task);
     task.then(() => activeHandlers.delete(task), () => {
@@ -524,21 +611,26 @@ export async function createLanServer(options = {}) {
   server.maxHeadersCount = 64;
   const heartbeat = setInterval(() => {
     for (const client of clients.values()) {
-      for (const stream of client.streams) if (!stream.destroyed && !stream.writableEnded) stream.write(': heartbeat\n\n');
+      for (const stream of client.streams) send(stream, 'heartbeat', {});
     }
   }, 15_000);
   heartbeat.unref();
-  const sweep = setInterval(async () => {
+  async function sweepStore() {
     const now = Date.now();
     for (const [room, state] of rooms) {
-      let removed = false;
-      for (const item of state.items.values()) if (Date.parse(item.expiresAt) <= now && !item.locked) { await removeItem(room, item); removed = true; }
-      if (removed) broadcast(room, 'snapshot', snapshot(room));
+      await removeExpiredItems(room, state, now);
       if (!state.items.size && ![...clients.values()].some((client) => client.room === room)) rooms.delete(room);
     }
-    for (const [id, client] of clients) if (!client.online && now - client.lastSeen > retentionMs) { clients.delete(id); tokens.delete(client.token); clearTimeout(client.offlineTimer); }
+    for (const [id, client] of clients) {
+      if (client.online || now - client.lastSeen < 3_600_000) continue;
+      clients.delete(id);
+      tokens.delete(client.tokenHash);
+      clearTimeout(client.offlineTimer);
+    }
     for (const [key, rate] of rates) if (rate.until < now) rates.delete(key);
-    await cleanOrphans();
+  }
+  const sweep = setInterval(() => {
+    commit(sweepStore).catch((error) => console.error('[过期清理失败]', error.message));
   }, config.sweepIntervalMs);
   sweep.unref();
   let cleanupPromise;
@@ -546,7 +638,7 @@ export async function createLanServer(options = {}) {
     clearInterval(heartbeat);
     clearInterval(sweep);
     for (const client of clients.values()) clearTimeout(client.offlineTimer);
-    cleanupPromise ||= fs.rm(dataDir, { recursive: true, force: true });
+    cleanupPromise ||= pending.then(releaseDirectory);
     return cleanupPromise;
   };
   server.on('close', () => {
@@ -563,7 +655,7 @@ export async function createLanServer(options = {}) {
       force.unref();
       try { await closed; } finally { clearTimeout(force); }
     }
-    // A destroyed upload still needs to roll back and close its file before Windows can delete it.
+    // Complete pending writes and roll back interrupted chunks before releasing the directory.
     await Promise.allSettled([...activeHandlers]);
     await cleanup();
   })();
@@ -571,33 +663,49 @@ export async function createLanServer(options = {}) {
   return server;
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+async function main() {
+  if (Number.parseInt(process.versions.node, 10) < 20) throw new Error('需要 Node.js 20 或更高版本。');
+  const open = process.argv.includes('--open');
+  const stop = process.argv.includes('--stop');
+  if (stop || process.argv.includes('--background')) return runLauncher(stop, open);
+  const server = await createLanServer();
+  const { port, host, dataDir, retentionHours } = server.lanConfig;
   try {
-    const server = await createLanServer();
-    server.on('error', (error) => {
-      console.error(error.code === 'EADDRINUSE' ? `端口 ${server.lanConfig.port} 已被占用，请设置其他 PORT。` : `无法启动服务：${error.message}`);
-      server.shutdown().finally(() => { process.exitCode = 1; });
-    });
-    server.listen(server.lanConfig.port, server.lanConfig.host, () => {
-      const port = server.address().port;
-      console.log(`\n邻传 · 局域网传输服务 v${VERSION}\n`);
-      console.log(`本机访问：http://localhost:${port}`);
-      for (const address of localAddresses(port)) console.log(`其他设备：${address}`);
-      console.log(`\n请让设备连接同一局域网，并允许 Node.js 通过专用网络防火墙。`);
-      console.log('请优先使用 Wi-Fi/以太网地址；VPN、虚拟网卡的备用地址可能无法从其他设备访问。');
-      console.log(`文件暂存 ${server.lanConfig.retentionHours} 小时；关闭服务会清空本次暂存。按 Ctrl+C 退出。\n`);
-      if (process.argv.includes('--open')) {
-        const address = server.address().address;
-        const host = ['0.0.0.0', '::', '127.0.0.1'].includes(address) ? 'localhost' : address.includes(':') ? `[${address}]` : address;
-        openBrowser(`http://${host}:${port}`);
+    const candidates = process.env.PORT == null ? [port, 3211, 3212, 3213, 0] : [port];
+    for (const candidate of candidates) {
+      try {
+        server.listen(candidate, host);
+        await once(server, 'listening');
+        server.lanConfig.port = server.address().port;
+        break;
+      } catch (error) {
+        if (error.code !== 'EADDRINUSE' || candidate === candidates.at(-1)) throw error;
       }
-    });
-    for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
-      server.shutdown().then(() => { process.exitCode = 0; }).catch((error) => { console.error(error.message); process.exitCode = 1; });
-      setTimeout(() => process.exit(0), 5000).unref();
-    });
+    }
   } catch (error) {
-    console.error(`无法启动服务：${error.message}`);
-    process.exitCode = 1;
+    await server.shutdown();
+    if (error.code === 'EADDRINUSE') throw new Error('端口 ' + port + ' 已被占用，请检查是否已启动或改用其他 PORT。');
+    throw error;
   }
+  const { local, addresses } = serviceAddresses(server);
+  console.log('邻传 · 局域网传输服务 v' + VERSION);
+  console.log('本机访问 ' + local);
+  for (const url of addresses) console.log('其他设备 ' + url);
+  if (!addresses.length) console.log('暂无局域网地址，请检查网络连接和 HOST 设置。');
+  console.log('数据目录 ' + dataDir);
+  console.log(retentionHours ? '已完成的内容保留 ' + retentionHours + ' 小时。' : '已完成的内容长期保存。');
+  console.log('按 Ctrl+C 结束服务，重新启动后可继续查看。');
+  process.send?.({ url: local });
+  if (open) openBrowser(local);
+  for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
+    server.shutdown().catch((error) => { console.error(error.message); process.exitCode = 1; });
+  });
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch((error) => {
+    console.error('无法启动服务', error.message);
+    process.send?.({ error: error.message });
+    process.exitCode = 1;
+  });
 }
