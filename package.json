@@ -1,6 +1,6 @@
 {
   "name": "neardrop-lan",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "private": true,
   "description": "邻传 NearDrop：无需客户端的局域网文字、图片与文件传输工具",
   "type": "module",

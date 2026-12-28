@@ -29,20 +29,22 @@ internal class TrayTest
         using (var limit = new Timer { Interval = 30000 })
         {
             setup.Invoke(null, new object[] { context, service, args[1], menu, tray, timer });
-            if (menu.Items.Count != 2 || menu.Items[1].Text != "退出快船" || service.HasExited) return 2;
-            Console.WriteLine("Menu: " + menu.Items[0].Text + " / " + menu.Items[1].Text);
+            if (menu.Items.Count != 3 || menu.Items[1].Text != "修复手机连接…" || menu.Items[2].Text != "退出快船" || service.HasExited) return 2;
+            Console.WriteLine("Menu: " + menu.Items[0].Text + " / " + menu.Items[1].Text + " / " + menu.Items[2].Text);
+            bool controlsDisabled = false;
             limit.Tick += delegate { timedOut = true; context.ExitThread(); };
             Application.Idle += delegate {
                 if (invoked) return;
                 invoked = true;
-                menu.Items[1].PerformClick();
-                Console.WriteLine("Controls disabled during shutdown: " + (!menu.Items[0].Enabled && !menu.Items[1].Enabled));
+                menu.Items[2].PerformClick();
+                controlsDisabled = !menu.Items[0].Enabled && !menu.Items[1].Enabled && !menu.Items[2].Enabled;
+                Console.WriteLine("Controls disabled during shutdown: " + controlsDisabled);
             };
             timer.Start();
             limit.Start();
             Application.Run(context);
             Console.WriteLine("Menu invoked: {0}, service exited: {1}, timeout: {2}",invoked,service.HasExited,timedOut);
-            if (!invoked || timedOut || !service.HasExited) return 3;
+            if (!invoked || !controlsDisabled || timedOut || !service.HasExited) return 3;
         }
         using (var client = new TcpClient())
         {

@@ -62,7 +62,7 @@ internal static class NearDropLauncher
                     case "--help":
                         string help = "NearDrop " + AppVersion + "\r\n\r\n"
                             + "Double-click to start and open the local management page.\r\n"
-                            + "Right-click the NearDrop icon to stop the service and quit.\r\n"
+                            + "Right-click the NearDrop icon to repair phone access or quit.\r\n"
                             + "--stop          Stop this user's verified NearDrop instance.\r\n"
                             + "--no-browser    Start without opening a browser.\r\n"
                             + "--no-tray       Start without a notification-area icon.\r\n"
@@ -131,6 +131,7 @@ internal static class NearDropLauncher
         string target = " --expect-pid=" + service.Id.ToString(CultureInfo.InvariantCulture);
         bool stopping = false;
         ToolStripItem open = menu.Items.Add("打开快船");
+        ToolStripItem repair = menu.Items.Add("修复手机连接…");
         ToolStripItem quit = menu.Items.Add("退出快船");
         EventHandler show = async delegate
         {
@@ -142,11 +143,32 @@ internal static class NearDropLauncher
         };
         open.Click += show;
         tray.DoubleClick += show;
+        repair.Click += async delegate
+        {
+            if (stopping || !repair.Enabled || service.HasExited) return;
+            if (MessageBox.Show("仅在可信网络中使用。快船将检查防火墙，必要时允许同一子网的设备通过 Wi-Fi 或网线连接当前端口。\r\n\r\n是否继续？",
+                "修复手机连接", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            if (service.HasExited) return;
+            repair.Enabled = quit.Enabled = false;
+            repair.Text = "正在检查连接…";
+            try
+            {
+                await Task.Run(delegate { RepairNetwork(runtime, service.Id); });
+                if (!service.HasExited) MessageBox.Show("防火墙规则已就绪。请让手机连接同一网络，再扫描快船页面上的二维码。",
+                    "修复手机连接", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            }
+            catch (Exception error) { if (!service.HasExited) ReportFailure(error); }
+            finally
+            {
+                repair.Text = "修复手机连接…";
+                repair.Enabled = quit.Enabled = true;
+            }
+        };
         quit.Click += async delegate
         {
-            if (stopping) return;
+            if (stopping || !quit.Enabled) return;
             stopping = true;
-            open.Enabled = quit.Enabled = false;
+            open.Enabled = repair.Enabled = quit.Enabled = false;
             quit.Text = "正在关闭服务…";
             tray.Text = "快船 · 正在关闭服务…";
             try
@@ -164,7 +186,7 @@ internal static class NearDropLauncher
                 stopping = false;
                 quit.Text = "退出快船";
                 tray.Text = "快船 · 邻传 NearDrop";
-                open.Enabled = quit.Enabled = true;
+                open.Enabled = repair.Enabled = quit.Enabled = true;
                 ReportFailure(error);
             }
         };
@@ -289,6 +311,25 @@ internal static class NearDropLauncher
     private static string RunNode(string runtime, string args)
     {
         ProcessStartInfo info = new ProcessStartInfo(Path.Combine(runtime,"runtime","node.exe"),"server.js " + args);
+        return RunHidden(info, runtime, 45000);
+    }
+
+    private static void RepairNetwork(string runtime, int serviceId)
+    {
+        string script = Path.Combine(runtime, "scripts", "repair-network.ps1");
+        string shell = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        // Keep the verified script read-only while PowerShell and its optional UAC child use it.
+        using (var guard = new FileStream(script, FileMode.Open, FileAccess.Read, FileShare.Read))
+        {
+            if (!VerifyRuntime(runtime)) throw new InvalidDataException("快船组件校验失败，请退出后重新打开快船。");
+            string args = "-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" + script
+                + "\" -Repair -ExpectedPid " + serviceId.ToString(CultureInfo.InvariantCulture);
+            RunHidden(new ProcessStartInfo(shell, args), runtime, 120000);
+        }
+    }
+
+    private static string RunHidden(ProcessStartInfo info, string runtime, int timeout)
+    {
         info.WorkingDirectory = runtime;
         info.UseShellExecute = false;
         info.CreateNoWindow = true;
@@ -300,10 +341,10 @@ internal static class NearDropLauncher
         {
             var output = process.StandardOutput.ReadToEndAsync();
             var errors = process.StandardError.ReadToEndAsync();
-            if (!process.WaitForExit(45000))
+            if (!process.WaitForExit(timeout))
             {
                 try { process.Kill(); } catch { }
-                throw new TimeoutException("NearDrop startup/shutdown timed out.");
+                throw new TimeoutException("快船操作超时，请稍后重试。");
             }
             // A detached descendant may inherit a pipe writer after PowerShell exits.
             // Never wait for its lifetime just to collect the launcher's diagnostics.

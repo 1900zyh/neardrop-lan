@@ -403,7 +403,7 @@ test('Windows network check follows the running service through a dynamic port w
   const app = await setup(t, { host: '0.0.0.0' });
   const { dataDir } = app.options;
   const port = Number(new URL(app.base).port);
-  const result = await checkWindowsNetwork(dataDir);
+  const result = await checkWindowsNetwork(dataDir, '-ExpectedPid', String(process.pid));
   assert.equal(result.error, undefined);
   assert.equal(result.program.toLowerCase(), process.execPath.toLowerCase());
   assert.equal(result.port, port);
@@ -413,6 +413,12 @@ test('Windows network check follows the running service through a dynamic port w
   assert.equal(changed.code, 1);
   assert.equal(changed.configured, false);
   assert.match(changed.error, /进程|路径/);
+  const staleTray = await checkWindowsNetwork(dataDir, '-ExpectedPid', String(process.pid + 1));
+  assert.equal(staleTray.code, 1);
+  assert.match(staleTray.error, /原快船进程/);
+  const elevated = await checkWindowsNetwork(path.join(dataDir, 'unused'), '-StoreDirectory',
+    path.join(dataDir, 'neardrop-v1'), '-ExpectedPid', String(process.pid), '-ExpectedNode', process.execPath, '-Port', String(port));
+  assert.deepEqual(elevated, result);
 });
 
 test('Windows network check refuses loopback-only and stopped services', { skip: process.platform !== 'win32' }, async (t) => {

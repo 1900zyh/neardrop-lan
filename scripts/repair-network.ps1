@@ -3,11 +3,14 @@
   [switch]$Repair,
   [string]$Port = '',
   [string]$ExpectedNode = '',
-  [int]$ExpectedPid = 0
+  [int]$ExpectedPid = 0,
+  [string]$StoreDirectory = ''
 )
 
 $ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) }
+catch { # A hidden process started by the Windows tray may not have a console.
+}
 $apply = $Repair -and -not $CheckOnly
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $elevated = [Security.Principal.WindowsPrincipal]::new($identity).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -38,14 +41,22 @@ function Read-NearDropStatus([string]$Directory) {
 }
 
 function Get-NearDropTarget {
-  if ($env:DATA_DIR) {
-    $service = Read-NearDropStatus (Join-Path $env:DATA_DIR 'neardrop-v1')
+  if ($StoreDirectory) {
+    $directories = @($StoreDirectory)
+  } elseif ($env:DATA_DIR) {
+    $directories = @(Join-Path $env:DATA_DIR 'neardrop-v1')
   } else {
-    $service = Read-NearDropStatus (Join-Path $env:LOCALAPPDATA 'NearDrop/neardrop-v1')
-    if (-not $service) {
-      $service = Read-NearDropStatus (Join-Path $env:LOCALAPPDATA 'Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/NearDrop/neardrop-v1')
-    }
+    $directories = @(
+      Join-Path $env:LOCALAPPDATA 'NearDrop/neardrop-v1'
+      Join-Path $env:LOCALAPPDATA 'Packages/OpenAI.Codex_2p2nqsd0c76g0/LocalCache/Local/NearDrop/neardrop-v1'
+    )
   }
+  foreach ($directory in $directories) {
+    $service = Read-NearDropStatus $directory
+    if ($service -and (-not $ExpectedPid -or $service.pid -eq $ExpectedPid)) { break }
+    $service = $null
+  }
+  if ($ExpectedPid -and -not $service) { throw '原快船进程已退出或改变，请重新打开快船。' }
   if (-not $service.url) { throw '请先启动快船并保持运行，再修复连接。自定义 DATA_DIR 时请使用同一数据目录。' }
   $url = [uri]$service.url
   $process = Get-Process -Id ([int]$service.pid) -ErrorAction Stop
@@ -70,7 +81,7 @@ function Get-NearDropTarget {
   if ($info.service -ne 'neardrop' -or $info.port -ne $url.Port -or $process.HasExited) {
     throw '快船服务状态已改变，请重新检查。'
   }
-  return [pscustomobject]@{ Program = $process.Path; Port = $url.Port; Id = $process.Id }
+  return [pscustomobject]@{ Program = $process.Path; Port = $url.Port; Id = $process.Id; Store = (Get-Item -LiteralPath $directory).FullName }
 }
 
 function Get-NearDropRule([string]$Store) {
@@ -118,10 +129,11 @@ try {
   }
 
   if (-not $state.configured -and -not $elevated) {
-    # Preserve both the original port and the Node.js installation across UAC.
+    # Preserve the same instance even when UAC changes the environment or working directory.
     $powerShellPath = Join-Path ([Environment]::GetFolderPath('System')) 'WindowsPowerShell\v1.0\powershell.exe'
     $arguments = '-NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "' + $PSCommandPath +
-      '" -Repair -Port ' + $state.port + ' -ExpectedPid ' + $target.Id + ' -ExpectedNode "' + $state.program + '"'
+      '" -Repair -Port ' + $state.port + ' -ExpectedPid ' + $target.Id + ' -ExpectedNode "' + $state.program +
+      '" -StoreDirectory "' + $target.Store + '"'
     $child = Start-Process -FilePath $powerShellPath -ArgumentList $arguments -Verb RunAs -WindowStyle Hidden -Wait -PassThru
     if ($child.ExitCode -ne 0) { throw '修复未完成，请检查快船是否仍在运行、数据目录和防火墙策略。' }
     # The elevated child has already checked the effective rule before returning success.

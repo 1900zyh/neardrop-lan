@@ -11,7 +11,7 @@ import { claimDirectory, dataDirectory, openBrowser, runLauncher } from './launc
 import { expired, openStore } from './storage.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const SAFE_IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 const PUBLIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],

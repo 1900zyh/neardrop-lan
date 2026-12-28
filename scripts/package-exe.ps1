@@ -30,7 +30,7 @@ if ($version -notmatch '^\d+\.\d+\.\d+$') { throw 'A numeric application version
 $source = Join-Path $PSScriptRoot 'windows-exe-launcher.cs'
 $icon = Join-Path $PSScriptRoot 'neardrop.ico'
 if (-not (Test-Path -LiteralPath $icon -PathType Leaf)) { throw 'The Windows application icon is missing: scripts/neardrop.ico' }
-$files = @('server.js','launcher.js','storage.js','package.json') + @(Get-ChildItem (Join-Path $projectDirectory 'public') -File | ForEach-Object { 'public/' + $_.Name })
+$files = @('server.js','launcher.js','storage.js','package.json','scripts/repair-network.ps1') + @(Get-ChildItem (Join-Path $projectDirectory 'public') -File | ForEach-Object { 'public/' + $_.Name })
 foreach ($relative in $files) {
   if (-not (Test-Path -LiteralPath (Join-Path $projectDirectory $relative) -PathType Leaf)) { throw "Required application file is missing: $relative" }
 }
