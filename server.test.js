@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { fork } from 'node:child_process';
+import { execFile, fork } from 'node:child_process';
+import { promisify } from 'node:util';
 import { once } from 'node:events';
 import fs from 'node:fs/promises';
 import os from 'node:os';
@@ -378,6 +379,53 @@ test('loopback-only service does not advertise a LAN invitation', async (t) => {
   assert.equal(info.localAccess, true);
   assert.deepEqual(info.addresses, []);
   assert.deepEqual(info.interfaces, []);
+});
+
+// Exercise the read-only check with no node.exe on PATH, just like the portable app.
+async function checkWindowsNetwork(dataDir, ...args) {
+  const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = fileURLToPath(new URL('./scripts/repair-network.ps1', import.meta.url));
+  const env = { ...process.env, DATA_DIR: dataDir, PORT: '' };
+  for (const key of Object.keys(env)) if (key.toLowerCase() === 'path') delete env[key];
+  env.PATH = path.join(process.env.SystemRoot, 'System32');
+  try {
+    const { stdout } = await promisify(execFile)(shell, [
+      '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script, '-CheckOnly', ...args,
+    ], { env, windowsHide: true, timeout: 20000 });
+    return { code: 0, ...JSON.parse(stdout) };
+  } catch (error) {
+    if (!error.stdout) throw error;
+    return { code: error.code, ...JSON.parse(error.stdout) };
+  }
+}
+
+test('Windows network check follows the running service through a dynamic port without PATH', { skip: process.platform !== 'win32' }, async (t) => {
+  const app = await setup(t, { host: '0.0.0.0' });
+  const { dataDir } = app.options;
+  const port = Number(new URL(app.base).port);
+  const result = await checkWindowsNetwork(dataDir);
+  assert.equal(result.error, undefined);
+  assert.equal(result.program.toLowerCase(), process.execPath.toLowerCase());
+  assert.equal(result.port, port);
+  assert.equal(result.ruleName, 'NearDrop-LAN-TCP-' + port);
+  assert.equal(result.code, result.configured ? 0 : 2);
+  const changed = await checkWindowsNetwork(dataDir, '-ExpectedNode', process.execPath + '.old');
+  assert.equal(changed.code, 1);
+  assert.equal(changed.configured, false);
+  assert.match(changed.error, /进程|路径/);
+});
+
+test('Windows network check refuses loopback-only and stopped services', { skip: process.platform !== 'win32' }, async (t) => {
+  const app = await setup(t);
+  const local = await checkWindowsNetwork(app.options.dataDir);
+  assert.equal(local.code, 1);
+  assert.equal(local.configured, false);
+  assert.match(local.error, /仅本机/);
+  await app.stop();
+  const stopped = await checkWindowsNetwork(app.options.dataDir);
+  assert.equal(stopped.code, 1);
+  assert.equal(stopped.configured, false);
+  assert.match(stopped.error, /启动/);
 });
 
 test('invitation addresses and adapter types update together as the host changes networks', async (t) => {
