@@ -11,7 +11,7 @@ import { claimDirectory, dataDirectory, openBrowser, runLauncher } from './launc
 import { expired, openStore } from './storage.js';
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url));
-const VERSION = '1.1.1';
+const VERSION = '1.3.0';
 const SAFE_IMAGES = new Set(['image/png', 'image/jpeg', 'image/gif', 'image/webp', 'image/avif']);
 const PUBLIC_FILES = new Map([
   ['/', ['index.html', 'text/html; charset=utf-8']],
@@ -172,6 +172,7 @@ export async function createLanServer(options = {}) {
   try { store = await openStore(dataDir); }
   catch (error) { await releaseDirectory(); throw error; }
   for (const diagnostic of store.diagnostics || []) console.error('[数据恢复] ' + diagnostic.message);
+  const identity = { service: 'neardrop', serverId: store.serverId };
   const clients = new Map();
   const tokens = new Map();
   const rooms = new Map();
@@ -224,17 +225,18 @@ export async function createLanServer(options = {}) {
   const itemEvent = (room, item) => broadcast(room, 'item', { item: publicItem(item) });
   const markOnline = (client) => {
     clearTimeout(client.offlineTimer);
-    client.lastSeen = Date.now();
+    client.lastActive = Date.now();
     const changed = !client.online;
     client.online = true;
     if (changed) presence(client.room);
   };
   const markOfflineLater = (client) => {
+    if (clients.get(client.id) !== client) return;
     clearTimeout(client.offlineTimer);
     client.offlineTimer = setTimeout(() => {
       if (client.streams.size) return;
       client.online = false;
-      client.lastSeen = Date.now();
+      client.lastActive = Date.now();
       presence(client.room);
     }, 15_000);
     client.offlineTimer.unref();
@@ -259,29 +261,35 @@ export async function createLanServer(options = {}) {
     if (removed) broadcast(room, 'snapshot', snapshot(room));
   };
   const register = (profile) => {
-    const client = { ...profile, streams: new Set(), online: false, lastSeen: Date.now() };
+    const client = { ...profile, streams: new Set(), online: false, lastActive: Date.now() };
     clients.set(client.id, client);
     tokens.set(client.tokenHash, client);
     return client;
   };
   const digest = (token) => createHash('sha256').update(token).digest('hex');
-  async function lookupDevice(token) {
+  function lookupDevice(token) {
     if (typeof token !== 'string' || !/^[a-zA-Z0-9_-]{43}$/.test(token)) return null;
     const hash = digest(token);
     if (tokens.has(hash)) return tokens.get(hash);
-    const device = await store.findDevice(hash);
+    const device = store.findDevice(hash);
     if (!device) return null;
     return tokens.get(hash) || register(device);
   }
-  async function auth(req, url, queryAllowed = false) {
+  function auth(req, url, queryAllowed = false) {
     const header = req.headers.authorization || '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : (queryAllowed ? url.searchParams.get('token') : '');
-    const client = await lookupDevice(token);
+    const client = lookupDevice(token);
     if (!client) throw new HttpError(401, '连接已失效，请重新加入空间', 'UNAUTHORIZED');
-    client.lastSeen = Date.now();
+    client.lastActive = Date.now();
     return client;
   }
+  function requireCurrentDevice(client) {
+    if (store.findDevice(client.tokenHash)?.id !== client.id) {
+      throw new HttpError(401, '设备身份已失效，请重新加入', 'UNAUTHORIZED');
+    }
+  }
   const findItem = (client, id, ownerOnly = false) => {
+    requireCurrentDevice(client);
     const item = roomFor(client.room).items.get(id);
     if (!item || expired(item)) throw new HttpError(404, '内容不存在或已过期', 'NOT_FOUND');
     if (ownerOnly && item.senderId !== client.id) throw new HttpError(403, '只有发送者可以操作此传输', 'FORBIDDEN');
@@ -291,6 +299,7 @@ export async function createLanServer(options = {}) {
   const knownHosts = new Set(['localhost', '127.0.0.1', '::1', os.hostname().toLowerCase(), config.host.toLowerCase()]);
 
   async function createItem(client, type, body) {
+    requireCurrentDevice(client);
     const room = client.room;
     const state = roomFor(room);
     const key = client.id + ':' + type + ':' + requestKey(body.requestId);
@@ -363,7 +372,7 @@ export async function createLanServer(options = {}) {
 
       if (req.method === 'GET' && url.pathname === '/api/info') {
         const { addresses, interfaces, port } = serviceAddresses(server, options.networkInterfaces);
-        return json(res, 200, { service: 'neardrop', addresses, interfaces, port, localAccess, ...publishedConfig(), version: VERSION });
+        return json(res, 200, { ...identity, addresses, interfaces, port, localAccess, ...publishedConfig(), version: VERSION });
       }
       if (!['GET', 'HEAD', 'PUT'].includes(req.method)) {
         const key = req.socket.remoteAddress || 'unknown';
@@ -374,35 +383,42 @@ export async function createLanServer(options = {}) {
       }
       if (req.method === 'POST' && url.pathname === '/api/join') {
         const body = await readJson(req);
-        const name = textValue(body.name, 40, '设备名称');
-        const room = body.room === 'lobby' || !body.room ? 'lobby' : String(body.room).trim().toUpperCase();
-        if (room !== 'lobby' && !/^[A-Z0-9]{6}$/.test(room)) throw new HttpError(400, '空间码需要 6 位大写字母或数字', 'INVALID_ROOM');
+        if (body.serverId !== undefined && body.serverId !== identity.serverId) {
+          throw new HttpError(409, '电脑标识已变化，请重新确认连接', 'SERVER_CHANGED', identity);
+        }
         const { client, token } = await commit(async () => {
           let token = body.token;
-          let client = await lookupDevice(token);
+          let client = lookupDevice(token);
+          if (token !== undefined && token !== null && token !== '' && !client) {
+            throw new HttpError(401, '此设备已被忘记，请主动重新加入', 'DEVICE_FORGOTTEN', { ...identity, remembered: false });
+          }
+          const name = textValue(body.name, 40, '设备名称');
+          const room = body.room === 'lobby' || !body.room ? 'lobby' : String(body.room).trim().toUpperCase();
+          if (room !== 'lobby' && !/^[A-Z0-9]{6}$/.test(room)) throw new HttpError(400, '空间码需要 6 位大写字母或数字', 'INVALID_ROOM');
+          const lastSeen = new Date().toISOString();
           // A device has a separate identity per space. Switching one tab cannot move another.
-          if (!client || client.id !== body.clientId || client.room !== room) {
-            if (clients.size >= 2000) throw new HttpError(503, '当前设备过多，请稍后重试', 'CLIENT_LIMIT');
+          if (!client || client.room !== room) {
+            if (store.deviceCount >= 2000) throw new HttpError(503, '已记住的设备过多，请先忘记不再使用的设备', 'CLIENT_LIMIT');
             token = randomBytes(32).toString('base64url');
-            const profile = { id: randomUUID(), name, room, mobile: Boolean(body.mobile), tokenHash: digest(token) };
+            const profile = { ...identity, id: randomUUID(), name, room, mobile: Boolean(body.mobile), tokenHash: digest(token), lastSeen };
             await store.saveDevice(profile);
             client = register(profile);
           } else {
             const mobile = typeof body.mobile === 'boolean' ? body.mobile : client.mobile;
-            if (client.name !== name || client.mobile !== mobile) {
-              await store.saveDevice({ ...client, name, mobile });
-              Object.assign(client, { name, mobile });
-              if (client.online) presence(room);
-            }
+            const changed = client.name !== name || client.mobile !== mobile;
+            await store.saveDevice({ ...client, name, mobile, lastSeen });
+            Object.assign(client, identity, { name, mobile, lastSeen });
+            if (changed && client.online) presence(room);
           }
           markOnline(client);
           markOfflineLater(client);
+          broadcast(room, 'devices-changed', {});
           return { client, token };
         });
-        return json(res, 200, { client: clientView(client), token, config: { ...publishedConfig(), localAccess }, snapshot: snapshot(room) });
+        return json(res, 200, { ...identity, client: clientView(client), token, config: { ...publishedConfig(), localAccess }, snapshot: snapshot(client.room) });
       }
       if (url.pathname === '/api/events' && req.method === 'GET') {
-        const client = await auth(req, url, true);
+        const client = auth(req, url, true);
         if (closing || res.destroyed) return res.end();
         if (client.streams.size >= 4) {
           const first = client.streams.values().next().value;
@@ -422,8 +438,35 @@ export async function createLanServer(options = {}) {
       }
       if (url.pathname.startsWith('/api/')) {
         const download = /^\/api\/files\/([^/]+)$/.exec(url.pathname);
-        const client = await auth(req, url, Boolean(download));
+        const client = auth(req, url, Boolean(download));
         const currentRoom = client.room;
+        const commitForClient = (action) => commit(() => { requireCurrentDevice(client); return action(); });
+        const deviceDeletion = /^\/api\/devices\/([^/]+)$/.exec(url.pathname);
+        if ((req.method === 'GET' && url.pathname === '/api/devices') || (req.method === 'DELETE' && deviceDeletion)) {
+          if (!localAccess) throw new HttpError(403, '只有本机可以管理已记住的设备', 'FORBIDDEN');
+          if (req.method === 'GET') {
+            const devices = store.listDevices(currentRoom).map(({ id, name, room, mobile, lastSeen }) => ({
+              id, name, room, mobile, online: Boolean(clients.get(id)?.online), lastSeen,
+            }));
+            return json(res, 200, { devices });
+          }
+          if (deviceDeletion[1] === client.id) throw new HttpError(400, '不能忘记当前设备', 'OWN_DEVICE');
+          await commitForClient(async () => {
+            const device = await store.removeDevice(deviceDeletion[1], currentRoom);
+            if (!device) throw new HttpError(404, '设备不存在', 'NOT_FOUND');
+            const target = clients.get(device.id);
+            tokens.delete(device.tokenHash);
+            clients.delete(device.id);
+            if (target) {
+              clearTimeout(target.offlineTimer);
+              for (const stream of target.streams) stream.end();
+              target.streams.clear();
+            }
+            presence(currentRoom);
+            broadcast(currentRoom, 'devices-changed', {});
+          });
+          return json(res, 200, { ok: true });
+        }
         if (req.method === 'GET' && url.pathname === '/api/snapshot') {
           markOnline(client);
           markOfflineLater(client);
@@ -431,17 +474,19 @@ export async function createLanServer(options = {}) {
         }
         if (req.method === 'PATCH' && url.pathname === '/api/profile') {
           const name = textValue((await readJson(req)).name, 40, '设备名称');
-          await commit(async () => {
+          await commitForClient(async () => {
+            if (!store.findDevice(client.tokenHash)) throw new HttpError(401, '连接已失效，请重新加入空间', 'UNAUTHORIZED');
             await store.saveDevice({ ...client, name });
             client.name = name;
             presence(currentRoom);
+            broadcast(currentRoom, 'devices-changed', {});
           });
           return json(res, 200, { client: clientView(client) });
         }
         if (req.method === 'POST' && ['/api/messages', '/api/transfers'].includes(url.pathname)) {
           const body = await readJson(req);
           const type = url.pathname === '/api/messages' ? 'text' : 'file';
-          const result = await commit(() => createItem(client, type, body));
+          const result = await commitForClient(() => createItem(client, type, body));
           return json(res, result.status, { item: publicItem(result.item) });
         }
         const transfer = /^\/api\/transfers\/([^/]+)(\/complete)?$/.exec(url.pathname);
@@ -464,6 +509,7 @@ export async function createLanServer(options = {}) {
             try {
               handle = await fs.open(item.filePath, 'r+');
               for await (const chunk of req) {
+                requireCurrentDevice(client);
                 if (written + chunk.length > config.chunkSize || offset + written + chunk.length > item.size) throw new HttpError(413, '上传分块超出允许范围', 'CHUNK_TOO_LARGE');
                 let cursor = 0;
                 while (cursor < chunk.length) {
@@ -476,8 +522,10 @@ export async function createLanServer(options = {}) {
               if (!written) throw new HttpError(400, '上传分块不能为空', 'EMPTY_CHUNK');
               await handle.sync();
               const progress = { offset: offset + written, expiresAt: expiry(true) };
-              await store.saveItem(currentRoom, { ...item, ...progress });
-              Object.assign(item, progress);
+              await commitForClient(async () => {
+                await store.saveItem(currentRoom, { ...item, ...progress });
+                Object.assign(item, progress);
+              });
             } catch (error) {
               if (handle) await handle.truncate(offset).catch(() => {});
               throw error;
@@ -492,7 +540,7 @@ export async function createLanServer(options = {}) {
           const cancel = req.method === 'DELETE' && !transfer[2];
           if (complete || cancel) {
             if (complete) await readJson(req);
-            await commit(async () => {
+            await commitForClient(async () => {
               findItem(client, item.id, true);
               if (item.locked) throw new HttpError(409, '文件正在写入，请稍后重试', 'UPLOAD_BUSY', { offset: item.offset });
               const status = complete ? 'ready' : 'cancelled';
@@ -622,7 +670,7 @@ export async function createLanServer(options = {}) {
       if (!state.items.size && ![...clients.values()].some((client) => client.room === room)) rooms.delete(room);
     }
     for (const [id, client] of clients) {
-      if (client.online || now - client.lastSeen < 3_600_000) continue;
+      if (client.online || now - client.lastActive < 3_600_000) continue;
       clients.delete(id);
       tokens.delete(client.tokenHash);
       clearTimeout(client.offlineTimer);

@@ -176,6 +176,6 @@ export async function runLauncher(stop, open) {
   if (!active?.url || active.url !== url || !Number.isSafeInteger(active.pid) || active.pid < 1 ||
       (expectedPid && active.pid !== expectedPid)) throw new Error('快船服务状态已更改，请重新打开。');
   console.log(active.pid);
-  console.log('邻传已在后台运行 ' + url);
+  console.log(process.argv.includes('--desktop-status') ? url : '邻传已在后台运行 ' + url);
   if (open) openBrowser(url);
 }

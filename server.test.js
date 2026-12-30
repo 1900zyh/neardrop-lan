@@ -381,6 +381,24 @@ test('loopback-only service does not advertise a LAN invitation', async (t) => {
   assert.deepEqual(info.interfaces, []);
 });
 
+test('desktop launch status returns the verified service without opening a browser or creating another server', async (t) => {
+  const app = await setup(t);
+  const env = { ...process.env, DATA_DIR: app.options.dataDir };
+  const { stdout } = await promisify(execFile)(process.execPath,
+    [serverFile, '--background', '--desktop-status', '--expect-pid=' + process.pid],
+    { env, windowsHide: true, timeout: 15000 });
+  const [pid, address] = stdout.trim().split(/\r?\n/);
+  assert.equal(Number(pid), process.pid);
+  const url = new URL(address);
+  assert.equal(url.protocol, 'http:');
+  assert.equal(url.hostname, 'localhost');
+  assert.equal(url.port, new URL(app.base).port);
+  const { stdout: regular } = await promisify(execFile)(process.execPath,
+    [serverFile, '--background', '--expect-pid=' + process.pid], { env, windowsHide: true, timeout: 15000 });
+  assert.match(regular, /邻传已在后台运行 http:\/\/localhost:/);
+  assert.equal((await app.request('GET', '/api/info')).port, Number(url.port));
+});
+
 // Exercise the read-only check with no node.exe on PATH, just like the portable app.
 async function checkWindowsNetwork(dataDir, ...args) {
   const shell = path.join(process.env.SystemRoot, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');

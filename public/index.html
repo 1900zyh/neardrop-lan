@@ -43,7 +43,16 @@
       <svg aria-hidden="true"><use href="/icons.svg#wifi-off"/></svg>
       <span id="connection-message">正在重新连接，请确认设备连接同一局域网。</span>
       <button id="reconnect-button">立即重连</button>
+      <button id="rejoin-button" aria-haspopup="dialog" aria-controls="rejoin-dialog" hidden>重新加入</button>
     </div>
+    <p id="session-storage-status" class="session-storage-status" role="status" hidden></p>
+    <section id="saved-entry-hint" class="saved-entry-hint" aria-label="保存当前空间入口" hidden>
+      <svg aria-hidden="true"><use href="/icons.svg#phone"/></svg>
+      <div><strong>保存当前空间入口</strong><p id="saved-entry-summary"></p>
+        <button id="saved-entry-button" class="action-button accent" aria-haspopup="dialog" aria-controls="saved-entry-dialog">下次免扫码连接</button>
+      </div>
+      <button id="dismiss-entry-hint" class="icon-button" aria-label="不再显示保存入口提示"><svg aria-hidden="true"><use href="/icons.svg#close"/></svg></button>
+    </section>
     <div class="layout">
       <div class="main-column">
         <section class="card send-card" aria-label="发送到当前空间">
@@ -133,6 +142,9 @@
             <button id="mobile-invite" class="mobile-only" aria-haspopup="dialog"><svg aria-hidden="true"><use href="/icons.svg#qr"/></svg>邀请设备</button>
           </div>
           <div id="devices" class="device-list"><p class="device-loading">正在连接当前空间…</p></div>
+          <button id="manage-devices-button" class="action-button manage-devices-button" type="button" aria-haspopup="dialog" aria-controls="remembered-dialog" hidden>
+            <svg aria-hidden="true"><use href="/icons.svg#devices"/></svg>管理已记住的设备
+          </button>
         </section>
         <section class="card invite-card" aria-labelledby="invite-title">
           <div class="section-heading">
@@ -220,6 +232,52 @@
     </form>
   </dialog>
 
+  <dialog id="remembered-dialog" class="modal remembered-modal" aria-labelledby="remembered-title" aria-describedby="remembered-note">
+    <div class="modal-heading">
+      <h2 id="remembered-title">已记住的设备</h2>
+      <button class="icon-button close-dialog" aria-label="关闭"><svg aria-hidden="true"><use href="/icons.svg#close"/></svg></button>
+    </div>
+    <p id="remembered-note" class="field-hint">仅服务电脑本机可管理当前空间的设备。离线设备仍会保留，在线设备才可实时接收。</p>
+    <div class="remembered-toolbar"><p id="remembered-status" role="status" aria-live="polite"></p>
+      <button id="refresh-devices-button" class="action-button" type="button"><svg aria-hidden="true"><use href="/icons.svg#retry"/></svg>刷新</button>
+    </div>
+    <ul id="remembered-devices" class="device-list remembered-devices" aria-label="当前空间已记住的设备"></ul>
+  </dialog>
+
+  <dialog id="forget-device-dialog" class="modal" aria-labelledby="forget-device-title" aria-describedby="forget-device-note">
+    <div class="modal-heading"><h2 id="forget-device-title">忘记此设备？</h2></div>
+    <p id="forget-device-name" class="confirmation-name" dir="auto"></p>
+    <p id="forget-device-note" class="field-hint">此设备将无法再使用原身份连接，需要在设备上确认后重新加入。已有文件、文字和接收记录仍会保留。本机身份无法在此删除。</p>
+    <div class="modal-actions">
+      <button id="forget-device-cancel" class="secondary-button close-dialog" type="button" autofocus>取消</button>
+      <button id="forget-device-confirm" class="primary-button danger-button" type="button">确认忘记</button>
+    </div>
+  </dialog>
+
+  <dialog id="rejoin-dialog" class="modal" aria-labelledby="rejoin-title" aria-describedby="rejoin-note">
+    <div class="modal-heading"><h2 id="rejoin-title">使用新身份重新加入？</h2></div>
+    <p id="rejoin-room-name" class="confirmation-name"></p>
+    <p id="rejoin-note" class="field-hint">已确认服务电脑忘记了原设备。继续会清除此浏览器当前空间仍保存的原身份，并创建新身份。其他空间的身份和服务电脑上的传输记录会保留，旧记录不会归属于新身份。</p>
+    <div class="modal-actions">
+      <button id="rejoin-cancel" class="secondary-button close-dialog" type="button" autofocus>取消</button>
+      <button id="rejoin-confirm" class="primary-button" type="button">确认重新加入</button>
+    </div>
+  </dialog>
+
+  <dialog id="saved-entry-dialog" class="modal" aria-labelledby="saved-entry-title" aria-describedby="entry-storage-note entry-network-note">
+    <div class="modal-heading">
+      <h2 id="saved-entry-title">下次免扫码连接</h2>
+      <button class="icon-button close-dialog" aria-label="关闭"><svg aria-hidden="true"><use href="/icons.svg#close"/></svg></button>
+    </div>
+    <p id="entry-storage-note" class="field-hint" role="status"></p>
+    <h3 id="saved-entry-platform" class="entry-platform"></h3>
+    <ol id="saved-entry-steps" class="saved-entry-steps"></ol>
+    <label for="saved-room-url">当前空间地址</label>
+    <input id="saved-room-url" class="saved-room-url" type="url" readonly spellcheck="false" aria-describedby="entry-network-note">
+    <button id="copy-saved-room-url" class="action-button entry-copy-button" type="button"><svg aria-hidden="true"><use href="/icons.svg#copy"/></svg>复制空间地址</button>
+    <p id="entry-network-note" class="modal-footnote">书签或主屏幕入口只是打开网页的方式，不代表已安装应用，也不提供离线连接。下次仍需电脑启动邻传、设备连接同一局域网、地址保持可用。请使用原浏览器和原地址，换浏览器、清除网站数据或电脑更换地址后，可能需要重新扫码。</p>
+  </dialog>
+
   <dialog id="delete-dialog" class="modal" aria-labelledby="delete-title" aria-describedby="delete-content delete-note">
     <div class="modal-heading"><h2 id="delete-title">删除这条传输记录？</h2></div>
     <p id="delete-content" dir="auto"></p>
@@ -260,6 +318,7 @@
     <div class="help-note"><strong>无法连接？</strong><p>在服务电脑上刷新邀请地址，选中与手机同网的 Wi-Fi 或以太网并重新扫码。若仍无法打开，请检查访客网络隔离，或在 Windows 上双击「修复连接.bat」检查并修复防火墙设置。</p></div>
     <p class="modal-footnote">文字与传输完成的文件由服务电脑<span class="retention-label"></span>，重启服务后可继续访问。<span id="upload-retention"></span>发送者和服务电脑均可删除记录。</p>
     <p class="modal-footnote">请在可信的局域网内使用。空间码仅用于分组，HTTP 传输未经端到端加密。</p>
+    <button id="saved-entry-help" class="action-button entry-copy-button" type="button" aria-haspopup="dialog" aria-controls="saved-entry-dialog" hidden><svg aria-hidden="true"><use href="/icons.svg#link"/></svg>下次免扫码连接</button>
   </dialog>
 
   <dialog id="copy-dialog" class="modal" aria-labelledby="copy-title">

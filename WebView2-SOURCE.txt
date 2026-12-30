@@ -1,0 +1,49 @@
+Microsoft.Web.WebView2 SDK 1.0.4443.33
+Official stable Microsoft NuGet package, Windows x64 redistributables.
+
+Package
+https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.4443.33
+
+Pinned download
+https://api.nuget.org/v3-flatcontainer/microsoft.web.webview2/1.0.4443.33/microsoft.web.webview2.1.0.4443.33.nupkg
+
+Package SHA-256
+a570cb0767db31c525040c4f889aa32cedbd71ff92d5fc2e0e98b85f9530d44b  microsoft.web.webview2.1.0.4443.33.nupkg
+
+SDK files and payload destinations
+lib/net462/Microsoft.Web.WebView2.Core.dll
+  -> webview/Microsoft.Web.WebView2.Core.dll
+  SHA-256 93698a7f03ad4eb61e011223bb705e3c1a2a8b8d0585208b0db3fb09c6367816
+lib/net462/Microsoft.Web.WebView2.WinForms.dll
+  -> webview/Microsoft.Web.WebView2.WinForms.dll
+  SHA-256 ef557532dbb4c668cb3a0d56b8aae45266ec7a2e175da6c20180abf9a97787e0
+runtimes/win-x64/native/WebView2Loader.dll
+  -> WebView2Loader.dll at the extracted runtime root
+  SHA-256 dd047a017443d2464760e48a135908e95a87d4b2a08e12e2b60ce54d94596044
+
+Build and cache
+scripts/package-exe.ps1 verifies the pinned package SHA-256 on every build.
+It downloads a missing package directly from api.nuget.org using HTTPS,
+without redirects, and bypasses proxies for that host.
+The package cache is build/microsoft.web.webview2.1.0.4443.33.nupkg.
+The three SDK files are extracted from the verified package on each build
+into build/webview2-SDK-1.0.4443.33/ using their payload destinations.
+Both managed DLLs are referenced by the .NET Framework C# compiler when
+compiling windows-exe-launcher.cs and windows-desktop-window.cs together.
+The manifest records the exact bundled bytes, sizes, and paths.
+All third-party binaries and downloaded packages remain in ignored build/.
+
+Redistribution license
+The package's Microsoft.Web.WebView2.nuspec declares a file license,
+LICENSE.txt. Its BSD-3-Clause-style terms permit source and binary
+redistribution with or without modification and require retention of
+the copyright notice, conditions, and disclaimer. The Microsoft name
+and contributor names cannot be used for endorsement without permission.
+WebView2-LICENSE.txt contains the complete package license unchanged.
+The build checks that notice against the verified package, allowing
+Windows and Unix line endings, and bundles both WebView2 notice files.
+
+Runtime prerequisite
+This package contains the WebView2 SDK assemblies and native loader.
+The Microsoft Edge WebView2 Runtime is a separate installation and is
+not included or downloaded by this packaging script.

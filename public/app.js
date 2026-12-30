@@ -3,6 +3,10 @@
 const $ = (selector) => document.querySelector(selector);
 const $$ = (selector) => [...document.querySelectorAll(selector)];
 const storage = {
+  inspect(key, session = false) {
+    try { return { available: true, raw: (session ? sessionStorage : localStorage).getItem(key) }; }
+    catch { return { available: false, raw: null }; }
+  },
   get(key, session = false) { try { return (session ? sessionStorage : localStorage).getItem(key); } catch { return null; } },
   read(key, session = false) { try { return JSON.parse(this.get(key, session)); } catch { return null; } },
   set(key, value, session = false) {
@@ -77,13 +81,39 @@ const state = {
   joining: false, reconnectTimer: null, reconnectAttempt: 0,
   filter: 'all', tab: 'file', running: 0, maxConcurrent: 2, renderFrame: null,
   sendingMessage: false, pendingMessage: null,
+  serverId: null, joinGeneration: 0, sessionBlock: null, sessionSnapshots: new Map(), requests: new Set(),
+  persistence: null, dismissedHints: new Set(), remembered: [], devicesRequest: 0, forgettingId: null,
 };
 
-function savedSession(room) {
+function parseSession(raw, room) {
+  try {
+    const entry = JSON.parse(raw);
+    return entry?.client?.room === room && typeof entry.client.id === 'string' && entry.client.id
+      && typeof entry.token === 'string' && entry.token ? entry : null;
+  } catch { return null; }
+}
+
+function sessionSnapshot(room) {
   const key = `neardrop-session:${room}`;
-  const entries = [state.sessions.get(room), storage.read(key), storage.read(key, true), storage.read('neardrop-session', true)];
-  return entries.find((entry) => entry?.client?.room === room && typeof entry.client.id === 'string'
-    && typeof entry.token === 'string' && entry.token);
+  const local = storage.inspect(key);
+  const temporary = storage.inspect(key, true);
+  const legacy = storage.inspect('neardrop-session', true);
+  return { room, local, temporary, legacy, checkLegacy: Boolean(parseSession(legacy.raw, room)) };
+}
+
+function sameSessionSnapshot(expected) {
+  const current = sessionSnapshot(expected.room);
+  return ['local', 'temporary', ...(expected.checkLegacy ? ['legacy'] : [])].every((kind) => {
+    if (!current[kind].available) return true;
+    return expected[kind].available ? expected[kind].raw === current[kind].raw : current[kind].raw === null;
+  });
+}
+
+function savedSession(room, snapshot = sessionSnapshot(room)) {
+  const previous = state.sessionSnapshots.get(room);
+  if (previous && sameSessionSnapshot(previous)) return state.sessions.get(room);
+  return parseSession(snapshot.local.raw, room) || parseSession(snapshot.temporary.raw, room)
+    || parseSession(snapshot.legacy?.raw, room);
 }
 
 function recentRooms() {
@@ -106,16 +136,47 @@ function renderRecentRooms() {
   }
 }
 
-function saveSession() {
-  const key = `neardrop-session:${state.room}`;
-  const session = { client: state.client, token: state.token };
-  state.sessions.set(state.room, session);
-  if (!storage.set(key, JSON.stringify(session))) storage.set(key, JSON.stringify(session), true);
-  storage.set('neardrop-name', state.name);
-  if (state.room !== 'lobby') {
-    const codes = [state.room, ...recentRooms().filter((room) => room !== state.room)];
+function saveSession(session, expected) {
+  // Check the exact stored bytes, including profile-only changes from another tab.
+  if (!sameSessionSnapshot(expected)) { blockStoredReplacement(); return false; }
+  const key = `neardrop-session:${expected.room}`;
+  const raw = JSON.stringify(session);
+  const local = storage.inspect(key);
+  if (local.available && (expected.local.available ? local.raw !== expected.local.raw : local.raw !== null)) {
+    blockStoredReplacement();
+    return false;
+  }
+  const persistent = expected.local.available && local.available && local.raw === expected.local.raw && storage.set(key, raw);
+  // Never erase an unreadable persistent record to make a temporary session fit.
+  const temporaryStore = storage.inspect(key, true);
+  if (temporaryStore.available && (expected.temporary.available
+    ? temporaryStore.raw !== expected.temporary.raw : temporaryStore.raw !== null)) {
+    blockStoredReplacement();
+    return false;
+  }
+  const temporary = !persistent && expected.temporary.available && temporaryStore.available && storage.set(key, raw, true);
+  const written = { ...expected,
+    local: persistent ? { available: true, raw } : expected.local,
+    temporary: temporary ? { available: true, raw } : expected.temporary,
+  };
+  if (!sameSessionSnapshot(written)) { blockStoredReplacement(); return false; }
+  const after = sessionSnapshot(expected.room);
+  if ((persistent && after.local.available && after.local.raw !== raw)
+    || (temporary && after.temporary.available && after.temporary.raw !== raw)) {
+    blockStoredReplacement();
+    return false;
+  }
+  for (const kind of ['local', 'temporary', 'legacy']) if (!after[kind].available) after[kind] = written[kind];
+  state.sessions.set(expected.room, session);
+  state.sessionSnapshots.set(expected.room, after);
+  state.persistence = persistent ? 'local' : temporary ? 'session' : 'memory';
+  storage.set('neardrop-name', session.client.name);
+  if (expected.room !== 'lobby') {
+    const codes = [expected.room, ...recentRooms().filter((room) => room !== expected.room)];
     storage.set('neardrop-recent', JSON.stringify(codes.slice(0, 6)));
   }
+  renderSessionStorage();
+  return true;
 }
 
 function restoreDraft() {
@@ -170,18 +231,26 @@ function toast(message, error = false) {
 }
 
 async function api(path, options = {}, timeoutMs = 20_000) {
-  const authenticated = state.token && path !== '/api/join' && path !== '/api/info';
-  const headers = { ...(authenticated ? { Authorization: `Bearer ${state.token}` } : {}), ...options.headers };
+  const authenticated = path !== '/api/join' && path !== '/api/info';
+  if (authenticated && (!currentIdentity() || !state.token || state.sessionBlock)) throw new Error('请先恢复当前设备的连接');
+  const token = state.token;
+  const revision = state.revision;
+  const headers = { ...(authenticated ? { Authorization: `Bearer ${token}` } : {}), ...options.headers };
   if (options.body && typeof options.body !== 'string') {
     headers['Content-Type'] = 'application/json';
     options.body = JSON.stringify(options.body);
   }
   const controller = new AbortController();
+  const abort = () => controller.abort();
+  const signal = options.signal;
+  if (signal?.aborted) abort();
+  signal?.addEventListener('abort', abort, { once: true });
+  if (authenticated) state.requests.add(controller);
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
   let response;
   let data;
   try {
-    response = await fetch(path, { ...options, headers, signal: controller.signal });
+    response = await fetch(path, { cache: 'no-store', ...options, headers, signal: controller.signal });
     data = await response.json();
   } catch (error) {
     if (error.name === 'AbortError') throw new Error('请求超时，请检查网络后重试');
@@ -189,12 +258,18 @@ async function api(path, options = {}, timeoutMs = 20_000) {
     throw new Error('网络连接中断，请检查网络后重试');
   } finally {
     clearTimeout(timeout);
+    signal?.removeEventListener('abort', abort);
+    state.requests.delete(controller);
+  }
+  if (authenticated && (revision !== state.revision || token !== state.token || !currentIdentity())) {
+    throw new Error('设备身份已更新，请重新加载页面');
   }
   if (!response.ok) {
     const error = new Error(data.error || `请求失败（${response.status}）`);
     error.status = response.status;
     error.code = data.code;
     error.item = data.item;
+    error.details = data.details || data;
     throw error;
   }
   return data;
@@ -214,11 +289,17 @@ function setConnection(status, reason = '连接中断') {
   updateConnectionLabel(status);
   $('#network-banner').hidden = status !== 'offline';
   if (status === 'offline') {
-    $('#connection-message').textContent = `${reason}。正在自动重连。请确认电脑已启动服务、设备在同一局域网。换网后请重新扫码。`;
+    $('#connection-message').textContent = state.sessionBlock ? reason
+      : `${reason}。已保存的设备身份会保留，正在自动重连。请确认电脑已启动服务、设备在同一局域网。`;
     state.info = { addresses: [], unavailable: true };
     renderConfig();
   }
+  const blocked = state.sessionBlock?.kind;
+  $('#reconnect-button').hidden = blocked === 'forgotten';
+  $('#reconnect-button').textContent = blocked === 'replaced' ? '重新加载' : '立即重连';
+  $('#rejoin-button').hidden = blocked !== 'forgotten';
   $('#choose-files-button').disabled = !state.online;
+  renderDeviceManagement();
   renderDevices();
   updateComposer();
 }
@@ -267,7 +348,7 @@ function receiveItem(item) {
 }
 
 function scheduleReconnect() {
-  if (state.reconnectTimer) return;
+  if (state.reconnectTimer || state.sessionBlock) return;
   const delay = Math.min(15000, 2000 * 2 ** Math.min(state.reconnectAttempt++, 3));
   state.reconnectTimer = setTimeout(() => {
     state.reconnectTimer = null;
@@ -297,6 +378,7 @@ function watchSpace() {
       const snapshot = await api('/api/snapshot', {}, 8000);
       if (activeWatch !== watch) return;
       if (itemRevision === before) applySnapshot(snapshot);
+      if ($('#remembered-dialog').open) void refreshRememberedDevices();
       watch.lastEvent = Date.now();
       if (typeof EventSource === 'function' && !document.hidden && Date.now() - watch.lastAttempt > 60_000) connect();
       else watch.timer = setTimeout(poll, 4000);
@@ -325,7 +407,7 @@ function watchSpace() {
     catch { fallback(); return; }
     watch.source = source;
     watch.timer = setTimeout(fallback, 6000);
-    const current = () => activeWatch === watch && source === watch.source;
+    const current = () => activeWatch === watch && source === watch.source && currentIdentity();
     function listen(type, receive) {
       source.addEventListener(type, (event) => {
         if (!current()) return;
@@ -347,7 +429,9 @@ function watchSpace() {
     listen('presence', ({ clients }) => {
       state.clients = clients || [];
       renderDevices();
+      if ($('#remembered-dialog').open) void refreshRememberedDevices();
     });
+    listen('devices-changed', () => { if ($('#remembered-dialog').open) void refreshRememberedDevices(); });
     listen('transfer-created', ({ requestId, id }) => {
       const task = state.tasks.get(requestId);
       if (task) task.remoteId = id;
@@ -359,31 +443,153 @@ function watchSpace() {
   connect();
 }
 
-async function joinSpace(room = state.room) {
-  if (state.joining) return;
-  state.joining = true;
+function currentIdentity() {
+  if (state.sessionBlock?.kind === 'replaced') return false;
+  const expected = state.sessionSnapshots.get(state.room);
+  if (expected && !sameSessionSnapshot(expected)) { blockStoredReplacement(); return false; }
+  return true;
+}
+
+function pauseIdentityTasks(expired, message) {
+  for (const task of state.tasks.values()) {
+    if (!expired && (task.pauseRequested || task.cancelRequested || task.sessionExpired
+      || !['queued', 'preparing', 'retrying', 'uploading', 'finishing'].includes(task.status))) continue;
+    task.pauseRequested = true;
+    task.connectionPaused = !expired;
+    task.xhr?.abort();
+    if (expired) {
+      task.cancelRequested = false;
+      task.cancelPending = false;
+      task.sessionExpired = true;
+      task.status = 'failed';
+      task.error = message;
+    } else if (!task.running && !['ready', 'cancelled', 'failed'].includes(task.status)) task.status = 'paused';
+  }
+}
+
+function resumeConnectionTasks() {
+  if (!state.online || state.joining || state.sessionBlock) return;
+  for (const task of state.tasks.values()) {
+    if (!task.connectionPaused || task.running || task.sessionExpired || task.cancelRequested) continue;
+    task.pauseRequested = false;
+    task.connectionPaused = false;
+    task.status = 'queued';
+  }
+  runQueue();
+}
+
+function stopIdentityWork(expired = false, message = '设备身份已更新，请取消此条目并重新选择文件发送') {
+  state.joinGeneration++;
+  state.joining?.controller?.abort();
+  state.joining = false;
+  state.revision++;
+  stopWatching();
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  state.polling = false;
+  for (const controller of state.requests) controller.abort();
+  pauseIdentityTasks(expired, message);
+  state.devicesRequest++;
+  $('#reconnect-button').disabled = false;
+  for (const id of ['preview-dialog', 'profile-dialog', 'remembered-dialog', 'forget-device-dialog', 'rejoin-dialog']) {
+    if ($(`#${id}`).open) $(`#${id}`).close();
+  }
+}
+
+function blockSession(kind, message, details = {}) {
+  stopIdentityWork(kind === 'replaced' || kind === 'forgotten', message);
+  state.sessionBlock = { kind, message, room: state.room, ...details };
+  state.token = null;
+  state.remembered = [];
+  // Remove cached authenticated image and download URLs after identity invalidation.
+  state.items.clear();
+  setConnection('offline', message);
+  scheduleHistory();
+  renderSessionStorage();
+}
+
+function blockStoredReplacement() {
+  if (state.sessionBlock?.kind === 'replaced') return;
+  blockSession('replaced', '此空间保存的设备身份已被其他页面更改。已停止连接和传输，请重新加载后使用最新身份。');
+}
+
+function verifiedServer(info) {
+  return info?.service === 'neardrop' && typeof info.serverId === 'string'
+    && /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(info.serverId);
+}
+
+function requireServer(info, serverId) {
+  if (!verifiedServer(info) || (serverId && info.serverId !== serverId)) {
+    const error = new Error('此地址无法确认是原来的邻传服务。原设备身份已保留，请检查网络或返回原地址。');
+    error.code = 'SERVER_CHANGED';
+    throw error;
+  }
+}
+
+function currentJoin(attempt) {
+  if (state.joining !== attempt || state.joinGeneration !== attempt.generation) return false;
+  if (!currentIdentity() || !sameSessionSnapshot(attempt.expected)) { blockStoredReplacement(); return false; }
+  return true;
+}
+
+async function joinSpace(room = state.room, freshExpected = null) {
+  if (state.joining || !currentIdentity()) return;
+  const known = state.sessionSnapshots.get(room);
+  if (known && !sameSessionSnapshot(known)) { blockStoredReplacement(); return; }
+  const expected = freshExpected || sessionSnapshot(room);
+  if (!sameSessionSnapshot(expected)) { blockStoredReplacement(); return; }
+  const saved = freshExpected ? null : savedSession(room, expected);
+  state.sessionSnapshots.set(room, expected);
+  if (saved) state.sessions.set(room, saved);
+  const attempt = { generation: ++state.joinGeneration, expected, controller: new AbortController() };
+  state.joining = attempt;
+  state.sessionBlock = null;
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
   stopWatching();
   state.polling = false;
   const switching = room !== state.room;
-  const saved = savedSession(room);
-  if (switching || (!state.client && !state.reconnectAttempt)) setConnection('connecting');
+  state.revision++;
+  for (const controller of state.requests) controller.abort();
+  pauseIdentityTasks(false);
+  setConnection('connecting');
   $('#reconnect-button').disabled = true;
-  if (!switching) void refreshInfo();
+  let info;
   try {
+    info = await api('/api/info', { signal: attempt.controller.signal }, 6500);
+    if (!currentJoin(attempt)) return;
+    requireServer(info, saved?.serverId);
+    // An unreadable store may already hold an identity. Do not silently replace it.
+    if (!saved && ((!expected.local.available || !expected.temporary.available) && !freshExpected)) {
+      state.persistence = 'memory';
+      renderSessionStorage();
+    }
     const joined = await api('/api/join', {
       method: 'POST',
+      signal: attempt.controller.signal,
       body: {
         name: state.name, mobile: device.mobile, room, fromRoom: state.room,
         clientId: saved?.client.id, token: saved?.token,
+        serverId: info.serverId,
       },
     }, 10_000);
+    if (!currentJoin(attempt)) return;
+    requireServer(joined, info.serverId);
+    if (joined.client?.room !== room || typeof joined.client.id !== 'string' || !joined.client.id
+      || typeof joined.token !== 'string' || !joined.token
+      || (saved && (joined.client.id !== saved.client.id || joined.token !== saved.token))) {
+      throw new Error('服务未能恢复原设备身份，已保留原记录，请检查服务版本后重试');
+    }
+    const session = { client: joined.client, token: joined.token, serverId: joined.serverId };
+    // Persist only after both responses agree. Older unbound records migrate here.
+    if (!saveSession(session, expected)) return;
     const previousId = state.client?.id;
     if (switching) enterRoom(room);
     state.client = joined.client;
     state.name = joined.client.name;
     state.token = joined.token;
+    state.serverId = joined.serverId;
+    state.info = info;
     state.config = { ...state.config, ...joined.config };
     if (!switching && previousId && previousId !== state.client.id) {
       state.revision++;
@@ -399,7 +605,6 @@ async function joinSpace(room = state.room) {
         task.sessionExpired = true;
       }
     }
-    saveSession();
     applySnapshot(joined.snapshot);
     renderIdentity();
     renderConfig();
@@ -408,15 +613,40 @@ async function joinSpace(room = state.room) {
     state.reconnectAttempt = 0;
     setConnection('online');
     watchSpace();
+    renderSessionStorage();
     if (switching) toast(room === 'lobby' ? '已切换到公共空间' : `已加入空间 ${room}`);
   } catch (error) {
+    if (!currentJoin(attempt)) return;
+    const details = error.details;
+    if (error.code === 'SERVER_CHANGED') {
+      blockSession('server', '当前地址的服务身份不符。原设备身份已保留，请返回原网络或原地址后重试。');
+      return;
+    }
+    const forgotten = saved && error.status === 401 && error.code === 'DEVICE_FORGOTTEN'
+      && verifiedServer(info) && details?.service === 'neardrop' && details.serverId === info.serverId
+      && details.remembered === false && (!saved.serverId || saved.serverId === info.serverId);
+    if (forgotten) {
+      if (switching) {
+        enterRoom(room);
+        state.client = null;
+        state.token = null;
+        state.serverId = null;
+        renderIdentity();
+      }
+      blockSession('forgotten', '服务电脑已忘记此设备。原身份仍保存在浏览器中，可确认后重新加入。',
+        { expected, saved, serverId: info.serverId });
+      return;
+    }
     setConnection('offline', error.message);
     if (switching) toast(`切换失败，${error.message}`, true);
     scheduleReconnect();
   } finally {
-    $('#reconnect-button').disabled = false;
-    state.joining = false;
-    scheduleHistory();
+    if (state.joining === attempt) {
+      $('#reconnect-button').disabled = false;
+      state.joining = false;
+      resumeConnectionTasks();
+      scheduleHistory();
+    }
   }
 }
 
@@ -433,7 +663,7 @@ function renderIdentity() {
 }
 
 function renderDevices() {
-  const clients = state.online ? state.clients.slice() : [];
+  const clients = state.online ? state.clients.filter((client) => client.online !== false) : [];
   clients.sort((a, b) => Number(b.id === state.client?.id) - Number(a.id === state.client?.id));
   $('#device-count').textContent = String(clients.length);
   $('.radar').hidden = !state.online;
@@ -465,6 +695,192 @@ function renderDevices() {
   }
 }
 
+function canManageDevices() {
+  return state.config.localAccess === true && !device.mobile;
+}
+
+function renderDeviceManagement() {
+  const allowed = canManageDevices();
+  $('#manage-devices-button').hidden = !allowed;
+  $('#manage-devices-button').disabled = !state.online;
+  if (!allowed || !state.online) {
+    for (const id of ['remembered-dialog', 'forget-device-dialog']) if ($(`#${id}`).open) $(`#${id}`).close();
+    state.remembered = [];
+  }
+}
+
+function renderRememberedDevices() {
+  const list = $('#remembered-devices');
+  const devices = state.remembered.filter((entry) => entry.room === state.room);
+  devices.sort((a, b) => Number(b.online) - Number(a.online)
+    || (new Date(b.lastSeen).getTime() || 0) - (new Date(a.lastSeen).getTime() || 0));
+  list.innerHTML = devices.map((entry) => {
+    const self = entry.id === state.client?.id;
+    const date = new Date(entry.lastSeen ?? NaN);
+    const lastSeen = Number.isFinite(date.getTime())
+      ? `<time datetime="${escapeHtml(date.toISOString())}">${escapeHtml(formatTime(date))}</time>` : '暂无记录';
+    return `<li class="device${self ? ' self' : ''}${entry.online ? '' : ' device-offline'}">
+      <span class="device-avatar">${icon(entry.mobile ? 'phone' : 'laptop')}</span>
+      <div class="device-info">
+        <div class="device-name"><span dir="auto">${escapeHtml(entry.name)}</span>${self ? '<span class="self-tag">本机</span>' : ''}</div>
+        <div class="device-subtitle">${entry.online ? '在线 · 可接收' : '离线'}</div>
+        <div class="device-last-seen">最近活动 ${lastSeen}</div>
+      </div>
+      ${self ? '' : `<button type="button" class="action-button danger" data-forget-device="${escapeHtml(entry.id)}" aria-haspopup="dialog" aria-controls="forget-device-dialog" aria-label="忘记设备 ${escapeHtml(entry.name)}">${icon('trash')}忘记</button>`}
+    </li>`;
+  }).join('');
+  $('#remembered-status').textContent = devices.length ? `当前空间共记住 ${devices.length} 台设备` : '当前空间暂无已记住的设备';
+}
+
+async function refreshRememberedDevices() {
+  if (!canManageDevices() || !state.online || !$('#remembered-dialog').open || !currentIdentity()) return;
+  const request = ++state.devicesRequest;
+  const revision = state.revision;
+  const button = $('#refresh-devices-button');
+  button.disabled = true;
+  $('#remembered-status').textContent = '正在刷新设备…';
+  try {
+    const result = await api('/api/devices');
+    if (request !== state.devicesRequest || revision !== state.revision || !canManageDevices() || !state.online) return;
+    if (!Array.isArray(result.devices)) throw new Error('设备列表响应不完整，请重试');
+    state.remembered = result.devices;
+    renderRememberedDevices();
+  } catch (error) {
+    if (request !== state.devicesRequest || revision !== state.revision) return;
+    $('#remembered-status').textContent = `刷新失败，${error.message}。下方可能仍显示上次的设备信息。`;
+  } finally {
+    if (request === state.devicesRequest) button.disabled = false;
+  }
+}
+
+function askToForgetDevice(id) {
+  if (!canManageDevices() || !state.online || state.forgettingId || !currentIdentity()) return;
+  const entry = state.remembered.find((item) => item.id === id && item.room === state.room);
+  if (!entry || id === state.client?.id) return;
+  const dialog = $('#forget-device-dialog');
+  dialog.dataset.id = id;
+  dialog.dataset.room = state.room;
+  $('#forget-device-name').textContent = entry.name;
+  dialog.showModal();
+}
+
+async function forgetDevice() {
+  const dialog = $('#forget-device-dialog');
+  const id = dialog.dataset.id;
+  if (!dialog.open || dialog.dataset.room !== state.room || id === state.client?.id
+    || !canManageDevices() || !state.online || state.forgettingId || !currentIdentity()) return;
+  const revision = state.revision;
+  state.forgettingId = id;
+  $('#forget-device-confirm').disabled = true;
+  $('#forget-device-cancel').disabled = true;
+  try {
+    await api(`/api/devices/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    if (revision !== state.revision) return;
+    dialog.close();
+    toast('已忘记此设备，传输记录仍然保留');
+    await refreshRememberedDevices();
+  } catch (error) {
+    if (revision === state.revision) toast(`未能忘记设备，${error.message}`, true);
+  } finally {
+    state.forgettingId = null;
+    $('#forget-device-confirm').disabled = false;
+    $('#forget-device-cancel').disabled = false;
+  }
+}
+
+function currentRoomUrl() {
+  // Construct an entry URL from the origin and room only, never from a token-bearing URL.
+  const url = new URL('/', location.origin);
+  if (state.room !== 'lobby') url.searchParams.set('room', state.room);
+  return url.href;
+}
+
+function renderSessionStorage() {
+  const persistent = state.persistence === 'local';
+  const warning = state.persistence && !persistent;
+  const message = persistent ? '设备身份已保存在此浏览器中，没有固定有效期。清除网站数据可能需要重新加入，被电脑忘记后需确认才能重新加入。'
+    : state.persistence === 'session' ? '长期存储不可用，设备身份仅保存在当前标签页的临时存储中。关闭标签页后可能需要重新加入，书签不会保存设备身份。'
+      : '浏览器存储不可用，设备身份仅在当前页面有效。刷新或关闭后可能需要重新加入，书签不会保存设备身份。';
+  $('#session-storage-status').hidden = !warning;
+  $('#session-storage-status').textContent = warning ? message : '';
+  $('#entry-storage-note').textContent = state.persistence ? message : '连接成功后会显示此浏览器能否保存设备身份。';
+  $('#saved-entry-summary').textContent = persistent ? '已记住此浏览器的设备身份，收藏当前空间地址可方便下次打开。' : message;
+  const hintKey = `neardrop-entry-hint:${state.room}`;
+  $('#saved-entry-hint').hidden = !device.mobile || !state.client || !state.persistence || Boolean(state.sessionBlock)
+    || state.dismissedHints.has(state.room) || storage.get(hintKey) === 'seen';
+  $('#saved-entry-help').hidden = !device.mobile;
+  $('#saved-room-url').value = currentRoomUrl();
+}
+
+function openSavedEntryGuide() {
+  renderSessionStorage();
+  const apple = device.system === 'iPhone' || device.system === 'iPad';
+  const steps = apple ? [
+    '在 Safari 中打开当前空间地址。如在微信等内置浏览器中，请先使用菜单中的“在浏览器中打开”。',
+    '在 Safari 的页面菜单、书签按钮或共享菜单中找到“添加书签”（部分版本显示“将书签添加至”），选择保存位置。菜单名称会随版本和布局变化。',
+    '也可在共享菜单中查看是否提供“添加到主屏幕”。若没有该选项，使用书签即可。不同浏览器或入口可能使用独立的网站数据，需以实际连接状态为准。',
+  ] : [
+    '在常用浏览器中打开当前空间地址。如在微信等内置浏览器中，请先使用菜单中的“在浏览器中打开”。',
+    '打开浏览器菜单，选择星标、“添加书签”或“收藏”，保存当前空间。',
+    '如果菜单提供“添加到主屏幕”或“创建快捷方式”，可按浏览器提示保存。若没有该选项，使用书签即可。',
+  ];
+  $('#saved-entry-platform').textContent = apple ? 'iPhone / iPad' : 'Android 及其他移动浏览器';
+  $('#saved-entry-steps').innerHTML = steps.map((step) => `<li>${escapeHtml(step)}</li>`).join('');
+  $('#saved-entry-dialog').showModal();
+}
+
+function askToRejoin() {
+  const blocked = state.sessionBlock;
+  if (blocked?.kind !== 'forgotten' || blocked.room !== state.room) return;
+  if (!sameSessionSnapshot(blocked.expected)) { blockStoredReplacement(); return; }
+  $('#rejoin-room-name').textContent = state.room === 'lobby' ? '公共空间' : `空间 ${state.room}`;
+  $('#rejoin-dialog').showModal();
+}
+
+async function confirmRejoin() {
+  const blocked = state.sessionBlock;
+  if (!$('#rejoin-dialog').open || blocked?.kind !== 'forgotten' || blocked.room !== state.room) return;
+  const button = $('#rejoin-confirm');
+  if (button.disabled) return;
+  button.disabled = true;
+  $('#rejoin-cancel').disabled = true;
+  try {
+    // Recheck the computer before honoring a reset confirmation from an older dialog.
+    const info = await api('/api/info', {}, 6500);
+    if (state.sessionBlock !== blocked || blocked.room !== state.room || !$('#rejoin-dialog').open) return;
+    requireServer(info, blocked.serverId);
+    if (!sameSessionSnapshot(blocked.expected)) { blockStoredReplacement(); return; }
+    const key = `neardrop-session:${state.room}`;
+    for (const [kind, name, temporary] of [['local', key, false], ['temporary', key, true], ['legacy', 'neardrop-session', true]]) {
+      if (kind === 'legacy' && !blocked.expected.checkLegacy) continue;
+      const expected = blocked.expected[kind];
+      if (!expected.available) {
+        if (expected.raw) throw new Error('存储不可用，暂时无法清除旧身份');
+        continue;
+      }
+      const current = storage.inspect(name, temporary);
+      if (!current.available) throw new Error('存储不可用，暂时无法清除旧身份');
+      if (current.raw !== expected.raw) { blockStoredReplacement(); return; }
+      if (current.raw !== null && !storage.set(name, null, temporary)) throw new Error('浏览器不允许清除旧身份，请检查存储权限');
+      expected.raw = null;
+    }
+    const room = state.room;
+    stopIdentityWork(true);
+    state.sessions.delete(room);
+    state.sessionSnapshots.delete(room);
+    state.client = null;
+    state.token = null;
+    state.serverId = null;
+    state.sessionBlock = null;
+    await joinSpace(room, sessionSnapshot(room));
+  } catch (error) {
+    if (state.sessionBlock === blocked) toast(`${error.message}，尚未重新加入`, true);
+  } finally {
+    button.disabled = false;
+    $('#rejoin-cancel').disabled = false;
+  }
+}
+
 function shareUrl(base = state.inviteBase) {
   if (!base) return '';
   const url = new URL('/', base);
@@ -481,11 +897,15 @@ function availableAddresses() {
 }
 
 async function refreshInfo() {
-  if (state.loadingInfo) return;
+  if (state.loadingInfo || state.joining || state.sessionBlock || !currentIdentity()) return;
+  const generation = state.joinGeneration;
   state.loadingInfo = true;
   for (const button of $$('.refresh-addresses')) button.disabled = true;
   try {
-    state.info = await api('/api/info', {}, 6500);
+    const info = await api('/api/info', {}, 6500);
+    if (generation !== state.joinGeneration || !currentIdentity()) return;
+    requireServer(info, state.serverId);
+    state.info = info;
     const before = state.config.localAccess;
     state.config = { ...state.config, ...state.info };
     if (before !== state.config.localAccess) scheduleHistory();
@@ -493,8 +913,10 @@ async function refreshInfo() {
       state.preferredAddress = null;
       storage.set('neardrop-network', null);
     }
-  } catch {
-    state.info = { addresses: [], unavailable: true };
+  } catch (error) {
+    if (generation !== state.joinGeneration) return;
+    if (error.code === 'SERVER_CHANGED') blockSession('server', '当前地址的服务身份不符，已停止连接。原设备身份已保留，请返回原地址后重试。');
+    else state.info = { addresses: [], unavailable: true };
   } finally {
     state.loadingInfo = false;
     for (const button of $$('.refresh-addresses')) button.disabled = false;
@@ -507,6 +929,7 @@ function durationLabel(hours) {
 }
 
 function renderConfig() {
+  renderDeviceManagement();
   $('#max-file-size').textContent = formatBytes(state.config.maxFileSize);
   const hours = state.config.retentionHours;
   const retention = hours ? `保留 ${durationLabel(hours)}` : '长期保存';
@@ -868,6 +1291,11 @@ function updateTaskProgress(task, value) {
 
 function uploadChunk(task, offset, blob) {
   return new Promise((resolve, reject) => {
+    if (task.sessionExpired || task.pauseRequested || !state.online || !currentIdentity()) {
+      reject(new Error('传输已暂停，请恢复连接后重试'));
+      return;
+    }
+    const revision = state.revision;
     const xhr = new XMLHttpRequest();
     task.xhr = xhr;
     xhr.upload.onprogress = (event) => {
@@ -881,6 +1309,10 @@ function uploadChunk(task, offset, blob) {
     xhr.timeout = 120000;
     xhr.responseType = 'json';
     xhr.onload = () => {
+      if (task.sessionExpired || revision !== state.revision || !currentIdentity()) {
+        reject(new Error('设备身份已更新，已停止原传输'));
+        return;
+      }
       const data = xhr.response || {};
       if (xhr.status >= 200 && xhr.status < 300 && Number.isSafeInteger(data.offset)) {
         resolve(data);
@@ -975,11 +1407,12 @@ async function runTask(task) {
     task.xhr = null;
     state.running--;
     scheduleHistory();
-    runQueue();
+    resumeConnectionTasks();
   }
 }
 
 function runQueue() {
+  if (!state.online || state.joining || state.sessionBlock || !currentIdentity()) return;
   for (const task of state.tasks.values()) {
     if (state.running >= state.maxConcurrent) break;
     if (task.status === 'queued' && !task.running) void runTask(task);
@@ -1124,6 +1557,7 @@ async function handleActivityAction(event) {
   const item = state.items.get(id);
   if (action === 'pause' && task && !['finishing', 'ready', 'cancelled', 'cancelling'].includes(task.status)) {
     task.pauseRequested = true;
+    task.connectionPaused = false;
     task.xhr?.abort();
     if (!task.running) task.status = 'paused';
     scheduleHistory();
@@ -1133,6 +1567,7 @@ async function handleActivityAction(event) {
     if (task.cancelPending) return cancelTask(task);
     task.status = 'queued';
     task.pauseRequested = false;
+    task.connectionPaused = false;
     task.cancelRequested = false;
     scheduleHistory();
     runQueue();
@@ -1205,7 +1640,7 @@ async function sendMessage(event) {
     resetHistory();
     toast('文字已发送到当前空间');
   } catch (error) {
-    toast(`${error.message}，内容已保留，可再次发送`, true);
+    if (revision === state.revision) toast(`${error.message}，内容已保留，可再次发送`, true);
   } finally {
     state.sendingMessage = false;
     button.innerHTML = `${icon('send')}发送文字`;
@@ -1287,9 +1722,10 @@ async function saveProfile(event) {
   try {
     const result = await api('/api/profile', { method: 'PATCH', body: { name } });
     if (revision !== state.revision) return;
+    const expected = state.sessionSnapshots.get(state.room);
+    if (!expected || !saveSession({ client: result.client, token: state.token, serverId: state.serverId }, expected)) return;
     state.client = result.client;
     state.name = result.client.name;
-    saveSession();
     state.clients = state.clients.map((client) => client.id === state.client.id ? state.client : client);
     renderDevices();
     $('#profile-dialog').close();
@@ -1413,6 +1849,27 @@ $('#devices').addEventListener('click', (event) => {
   if (event.target.closest('#profile-button')) openProfile();
 });
 $('#profile-form').addEventListener('submit', saveProfile);
+$('#manage-devices-button').addEventListener('click', () => {
+  if (!canManageDevices() || !state.online || !currentIdentity()) return;
+  $('#remembered-dialog').showModal();
+  void refreshRememberedDevices();
+});
+$('#refresh-devices-button').addEventListener('click', () => void refreshRememberedDevices());
+$('#remembered-devices').addEventListener('click', (event) => {
+  const id = event.target.closest('[data-forget-device]')?.dataset.forgetDevice;
+  if (id) askToForgetDevice(id);
+});
+$('#forget-device-confirm').addEventListener('click', () => void forgetDevice());
+$('#rejoin-button').addEventListener('click', askToRejoin);
+$('#rejoin-confirm').addEventListener('click', () => void confirmRejoin());
+$('#saved-entry-button').addEventListener('click', openSavedEntryGuide);
+$('#saved-entry-help').addEventListener('click', openSavedEntryGuide);
+$('#copy-saved-room-url').addEventListener('click', () => void copyText(currentRoomUrl(), '当前空间地址已复制'));
+$('#dismiss-entry-hint').addEventListener('click', () => {
+  state.dismissedHints.add(state.room);
+  storage.set(`neardrop-entry-hint:${state.room}`, 'seen');
+  renderSessionStorage();
+});
 
 // Support mobile browsers that implement fetch but predate native modal dialogs.
 function enableDialogFallback(dialog) {
@@ -1445,16 +1902,27 @@ function enableDialogFallback(dialog) {
   };
   backdrop.addEventListener('click', (event) => { if (event.target === backdrop) cancel(); });
   backdrop.addEventListener('keydown', (event) => { if (event.key === 'Escape' && !event.isComposing) cancel(); });
+  backdrop.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab') return;
+    const controls = [...dialog.querySelectorAll('button, a[href], input, textarea, select, [tabindex="0"]')]
+      .filter((element) => !element.disabled && !element.hidden && element.getClientRects().length);
+    if (!controls.length) { event.preventDefault(); dialog.focus(); return; }
+    const first = controls[0];
+    const last = controls[controls.length - 1];
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first.focus(); }
+  });
 }
 
 $$('.close-dialog').forEach((button) => button.addEventListener('click', () => button.closest('dialog').close()));
 for (const dialog of $$('dialog')) {
   if (typeof dialog.showModal !== 'function') enableDialogFallback(dialog);
   dialog.addEventListener('click', (event) => {
-    if (event.target !== dialog || (dialog.id === 'delete-dialog' && state.deletingId)) return;
+    if (event.target !== dialog || dialogBusy(dialog)) return;
     const { left, right, top, bottom } = dialog.getBoundingClientRect();
     if (event.clientX < left || event.clientX > right || event.clientY < top || event.clientY > bottom) dialog.close();
   });
+  dialog.addEventListener('cancel', (event) => { if (dialogBusy(dialog)) event.preventDefault(); });
   dialog.addEventListener('close', () => {
     const region = dialog.querySelector('.toast-region');
     if (region) {
@@ -1464,20 +1932,35 @@ for (const dialog of $$('dialog')) {
   });
 }
 
-$('#reconnect-button').addEventListener('click', () => joinSpace());
+function dialogBusy(dialog) {
+  return (dialog.id === 'delete-dialog' && state.deletingId)
+    || (dialog.id === 'forget-device-dialog' && state.forgettingId)
+    || (dialog.id === 'rejoin-dialog' && $('#rejoin-confirm').disabled);
+}
+
+$('#reconnect-button').addEventListener('click', () => {
+  if (state.sessionBlock?.kind === 'replaced') location.reload();
+  else void joinSpace();
+});
 function refreshConnection() {
-  if (state.joining) return;
+  if (state.joining || state.sessionBlock || !currentIdentity()) return;
   if (!activeWatch || !state.online || Date.now() - activeWatch.lastEvent > 20_000) void joinSpace();
   else void refreshInfo();
 }
 window.addEventListener('offline', () => {
   stopWatching();
   setConnection('offline', '网络已断开');
+  pauseIdentityTasks(false);
   scheduleReconnect();
 });
 window.addEventListener('online', refreshConnection);
 window.addEventListener('storage', (event) => {
   if (event.key === 'neardrop-name' && event.newValue) state.name = event.newValue;
+  const snapshots = [state.sessionSnapshots.get(state.room), state.joining?.expected, state.sessionBlock?.expected].filter(Boolean);
+  for (const expected of snapshots) {
+    if (event.key !== null && event.key !== `neardrop-session:${expected.room}` && event.key !== 'neardrop-session') continue;
+    if (!sameSessionSnapshot(expected)) { blockStoredReplacement(); break; }
+  }
 });
 document.addEventListener('visibilitychange', () => {
   if (!document.hidden) refreshConnection();
@@ -1486,12 +1969,18 @@ window.addEventListener('pageshow', (event) => {
   if (event.persisted) refreshConnection();
 });
 window.addEventListener('pagehide', () => {
+  state.joinGeneration++;
+  state.joining?.controller?.abort();
+  state.joining = false;
+  state.online = false;
+  $('#reconnect-button').disabled = false;
   stopWatching();
+  pauseIdentityTasks(false);
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
 });
 setInterval(() => {
-  if (!document.hidden && state.online) void refreshInfo();
+  if (!document.hidden && state.online && !state.sessionBlock) void refreshInfo();
 }, 15_000);
 window.addEventListener('beforeunload', (event) => {
   if (state.tasks.size) {

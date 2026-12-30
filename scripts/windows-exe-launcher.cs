@@ -13,6 +13,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using System.Runtime.InteropServices;
 
 
 [assembly: AssemblyTitle("NearDrop")]
@@ -27,6 +28,10 @@ internal static class NearDropLauncher
     private const string AppVersion = "@@APP_VERSION@@";
     private const string NodeVersion = "@@NODE_VERSION@@";
     private static bool noDialog;
+    private static Action showDesktop;
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern bool SetDllDirectory(string directory);
 
     [STAThread]
     private static int Main(string[] args)
@@ -52,7 +57,8 @@ internal static class NearDropLauncher
                 switch (arg)
                 {
                     case "--stop": stop = true; break;
-                    case "--no-browser": browser = false; break;
+                    case "--no-browser":
+                    case "--no-window": browser = false; break;
                     case "--no-tray": tray = false; break;
                     case "--no-dialog": break;
                     case "--extract-only": extractOnly = true; break;
@@ -60,16 +66,16 @@ internal static class NearDropLauncher
                         Console.WriteLine("NearDrop " + AppVersion + " (Windows x64; Node.js " + NodeVersion + ")");
                         return 0;
                     case "--help":
-                        string help = "NearDrop " + AppVersion + "\r\n\r\n"
-                            + "Double-click to start and open the local management page.\r\n"
-                            + "Right-click the NearDrop icon to repair phone access or quit.\r\n"
-                            + "--stop          Stop this user's verified NearDrop instance.\r\n"
-                            + "--no-browser    Start without opening a browser.\r\n"
-                            + "--no-tray       Start without a notification-area icon.\r\n"
-                            + "--no-dialog     Write errors to stderr instead of a dialog.\r\n"
-                            + "--extract-only  Prepare the bundled runtime without starting.\r\n"
-                            + "--version       Print the bundled application/runtime version.\r\n\r\n"
-                            + "PORT and DATA_DIR override the port and data directory.";
+                        string help = "快船 " + AppVersion + "\r\n\r\n"
+                            + "双击打开独立窗口，手机继续扫码连接。关闭窗口后在托盘继续运行。\r\n"
+                            + "--stop          停止当前用户的快船服务，保留传输记录。\r\n"
+                            + "--no-window     后台启动，不显示独立窗口。\r\n"
+                            + "--no-browser    与 --no-window 相同，兼容旧命令。\r\n"
+                            + "--no-tray       不显示通知区域图标。\r\n"
+                            + "--no-dialog     将错误写入标准错误输出。\r\n"
+                            + "--extract-only  仅解包运行组件，不启动服务。\r\n"
+                            + "--version       显示应用及运行时版本。\r\n\r\n"
+                            + "PORT 和 DATA_DIR 可指定端口及数据目录。";
                         Console.WriteLine(help);
                         if (!noDialog) MessageBox.Show(help, "NearDrop", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         return 0;
@@ -79,9 +85,15 @@ internal static class NearDropLauncher
             string runtime = PrepareRuntime();
             if (extractOnly) { Console.WriteLine(runtime); return 0; }
             if (stop) { Console.Write(RunNode(runtime,"--stop")); return 0; }
-            string result = RunNode(runtime, browser ? "--background --open" : "--background");
+            string result = RunNode(runtime, "--background --desktop-status");
             Console.Write(result);
-            if (tray) RunTray(Int32.Parse(result.Trim().Split('\n')[0]), runtime);
+            string[] status = result.Trim().Split('\n');
+            if (status.Length < 2) throw new IOException("无法读取快船服务地址。");
+            if (tray || browser)
+            {
+                ConfigureDesktopRuntime(runtime);
+                RunTray(Int32.Parse(status[0].Trim()), runtime, status[1].Trim(), browser, tray);
+            }
             return 0;
         }
         catch (Exception error)
@@ -91,19 +103,30 @@ internal static class NearDropLauncher
         }
     }
 
-    private static void RunTray(int serviceId, string runtime)
+    private static void ConfigureDesktopRuntime(string runtime)
+    {
+        if (!SetDllDirectory(runtime)) throw new IOException("无法加载快船窗口组件。");
+        AppDomain.CurrentDomain.AssemblyResolve += delegate(object sender, ResolveEventArgs args) {
+            string name = new AssemblyName(args.Name).Name;
+            if (name != "Microsoft.Web.WebView2.Core" && name != "Microsoft.Web.WebView2.WinForms") return null;
+            return Assembly.LoadFrom(Path.Combine(runtime, "webview", name + ".dll"));
+        };
+    }
+
+    private static void RunTray(int serviceId, string runtime, string serviceUrl, bool visible, bool trayEnabled)
     {
         if (serviceId <= 0) throw new IOException("无法确认快船服务的进程号。");
         Process service;
         try { service = Process.GetProcessById(serviceId); }
         catch (ArgumentException) { return; }
         using (service)
+        using (EventWaitHandle activate = new EventWaitHandle(false, EventResetMode.AutoReset, @"Local\NearDropWindow-" + serviceId.ToString(CultureInfo.InvariantCulture)))
         using (Mutex owner = new Mutex(false, @"Local\NearDropTray-" + serviceId.ToString(CultureInfo.InvariantCulture)))
         {
             bool owns;
             try { owns = owner.WaitOne(0); }
             catch (AbandonedMutexException) { owns = true; }
-            if (!owns) return;
+            if (!owns) { if (visible) activate.Set(); return; }
             try
             {
                 if (service.HasExited) return;
@@ -113,12 +136,35 @@ internal static class NearDropLauncher
                 using (ContextMenuStrip menu = new ContextMenuStrip())
                 using (NotifyIcon tray = new NotifyIcon())
                 using (System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer())
+                using (NearDropDesktopWindow window = new NearDropDesktopWindow(serviceUrl))
                 {
+                    showDesktop = window.ShowWindow;
+                    if (!trayEnabled)
+                    {
+                        window.DisableTrayMode();
+                        bool closing = false;
+                        window.FormClosing += async delegate(object sender, FormClosingEventArgs e) {
+                            if (e.CloseReason != CloseReason.UserClosing) return;
+                            e.Cancel = true;
+                            if (closing || MessageBox.Show(window, "退出将停止当前快船服务，请确认文件已传输完成。是否退出？",
+                                "退出快船", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                            closing = true;
+                            try
+                            {
+                                await Task.Run(delegate { return RunNode(runtime, "--stop --expect-pid=" + serviceId.ToString(CultureInfo.InvariantCulture)); });
+                                context.ExitThread();
+                            }
+                            catch (Exception error) { closing = false; ReportFailure(error); }
+                        };
+                    }
                     ConfigureTray(context, service, runtime, menu, tray, timer);
                     tray.Icon = icon;
-                    tray.Visible = true;
+                    tray.Visible = trayEnabled;
+                    timer.Tick += delegate { if (activate.WaitOne(0)) window.ShowWindow(); };
                     timer.Start();
+                    if (visible) window.ShowWindow();
                     Application.Run(context);
+                    showDesktop = null;
                 }
             }
             finally { owner.ReleaseMutex(); }
@@ -137,7 +183,7 @@ internal static class NearDropLauncher
         {
             if (stopping || !open.Enabled || service.HasExited) return;
             open.Enabled = false;
-            try { await Task.Run(delegate { return RunNode(runtime, "--background --open" + target); }); }
+            try { if (showDesktop != null) showDesktop(); else await Task.Run(delegate { return RunNode(runtime, "--background" + target); }); }
             catch (Exception error) { if (!stopping && !service.HasExited) ReportFailure(error); }
             finally { if (!stopping) open.Enabled = true; }
         };
